@@ -1,0 +1,582 @@
+diff --git a/aten/src/ATen/native/mps/kernels/AmdGemm.metal b/aten/src/ATen/native/mps/kernels/AmdGemm.metal
+--- a/aten/src/ATen/native/mps/kernels/AmdGemm.metal
++++ b/aten/src/ATen/native/mps/kernels/AmdGemm.metal
+@@ -1943,3 +1943,495 @@
+ DEFINE_AMD_GEMM_AG(bf16_64, ushort, 64, 64, 32, 8, 8, 8u)
+ DEFINE_AMD_GEMM_AG(f16_16, half, 16, 64, 32, 4, 4, 1u)
+ DEFINE_AMD_GEMM_AG(bf16_16, ushort, 16, 64, 32, 4, 4, 1u)
++
++// ============================================================================
++// Opt-in FAST fp16 GEMM (PYTORCH_MPS_AMD_GEMM_FAST=1, default OFF)
++// Packed half4 FMA (v_pk_fma_f16) flushed to fp32 every 8 K-products via
++// fma(float4(p), 1.0f, acc) (v_fma_mix_f32), with fp32 epilogue & one rounding.
++// ============================================================================
++
++namespace amd_gemm_fast {
++
++inline void store_t_u4_half(uint4 raw, threadgroup half* dst, uint stride, uint col) {
++  half4 lo = as_type<half4>(raw.xy);
++  half4 hi = as_type<half4>(raw.zw);
++  dst[0u * stride + col] = lo.x;
++  dst[1u * stride + col] = lo.y;
++  dst[2u * stride + col] = lo.z;
++  dst[3u * stride + col] = lo.w;
++  dst[4u * stride + col] = hi.x;
++  dst[5u * stride + col] = hi.y;
++  dst[6u * stride + col] = hi.z;
++  dst[7u * stride + col] = hi.w;
++}
++
++template <uint SA, uint SB, bool INIT>
++inline void step1_h4(
++    thread half4 (&p)[8][2],
++    threadgroup const half* As,
++    threadgroup const half* Bs,
++    uint m0,
++    uint m1,
++    uint n0,
++    uint n1,
++    uint k) {
++  half4 a0 = *(threadgroup const half4*)(As + k * SA + m0);
++  half4 b0 = *(threadgroup const half4*)(Bs + k * SB + n0);
++  half4 b1 = *(threadgroup const half4*)(Bs + k * SB + n1);
++  if (INIT) {
++    p[0][0] = a0.xxxx * b0;
++    p[0][1] = a0.xxxx * b1;
++    p[1][0] = a0.yyyy * b0;
++    p[1][1] = a0.yyyy * b1;
++    p[2][0] = a0.zzzz * b0;
++    p[2][1] = a0.zzzz * b1;
++    p[3][0] = a0.wwww * b0;
++    p[3][1] = a0.wwww * b1;
++  } else {
++    p[0][0] = fma(a0.xxxx, b0, p[0][0]);
++    p[0][1] = fma(a0.xxxx, b1, p[0][1]);
++    p[1][0] = fma(a0.yyyy, b0, p[1][0]);
++    p[1][1] = fma(a0.yyyy, b1, p[1][1]);
++    p[2][0] = fma(a0.zzzz, b0, p[2][0]);
++    p[2][1] = fma(a0.zzzz, b1, p[2][1]);
++    p[3][0] = fma(a0.wwww, b0, p[3][0]);
++    p[3][1] = fma(a0.wwww, b1, p[3][1]);
++  }
++  half4 a1 = *(threadgroup const half4*)(As + k * SA + m1);
++  if (INIT) {
++    p[4][0] = a1.xxxx * b0;
++    p[4][1] = a1.xxxx * b1;
++    p[5][0] = a1.yyyy * b0;
++    p[5][1] = a1.yyyy * b1;
++    p[6][0] = a1.zzzz * b0;
++    p[6][1] = a1.zzzz * b1;
++    p[7][0] = a1.wwww * b0;
++    p[7][1] = a1.wwww * b1;
++  } else {
++    p[4][0] = fma(a1.xxxx, b0, p[4][0]);
++    p[4][1] = fma(a1.xxxx, b1, p[4][1]);
++    p[5][0] = fma(a1.yyyy, b0, p[5][0]);
++    p[5][1] = fma(a1.yyyy, b1, p[5][1]);
++    p[6][0] = fma(a1.zzzz, b0, p[6][0]);
++    p[6][1] = fma(a1.zzzz, b1, p[6][1]);
++    p[7][0] = fma(a1.wwww, b0, p[7][0]);
++    p[7][1] = fma(a1.wwww, b1, p[7][1]);
++  }
++}
++
++template <uint SA, uint SB>
++inline void compute_f8_h4(
++    thread float4 (&acc)[8][2],
++    threadgroup const half* As,
++    threadgroup const half* Bs,
++    uint m0,
++    uint m1,
++    uint n0,
++    uint n1) {
++  for (uint ko = 0u; ko < 32u; ko += 8u) {
++    half4 p[8][2];
++    step1_h4<SA, SB, true>(p, As, Bs, m0, m1, n0, n1, ko);
++    #pragma clang loop unroll(disable)
++    for (uint ki = 1u; ki < 8u; ++ki) {
++      step1_h4<SA, SB, false>(p, As, Bs, m0, m1, n0, n1, ko + ki);
++    }
++    #pragma unroll
++    for (int i = 0; i < 8; ++i) {
++      acc[i][0] = fma(float4(p[i][0]), float4(1.0f), acc[i][0]);
++      acc[i][1] = fma(float4(p[i][1]), float4(1.0f), acc[i][1]);
++    }
++  }
++}
++
++template <int NTH, int A_IT, bool CLAMP_M>
++inline void load_a_regs(
++    device const half* A,
++    uint m_base,
++    uint M,
++    uint sa0,
++    uint kb,
++    uint tid,
++    thread uint4 (&ar)[A_IT]) {
++  #pragma unroll
++  for (int l = 0; l < A_IT; ++l) {
++    uint idx = tid + uint(l) * uint(NTH);
++    uint lm = idx >> 2;
++    uint lk8 = (idx & 3u) << 3;
++    uint gm = CLAMP_M ? min(m_base + lm, M - 1u) : (m_base + lm);
++    ar[l] = *(device const uint4*)(A + ulong(gm) * ulong(sa0) + ulong(kb + lk8));
++  }
++}
++
++template <int NTH, int A_IT, uint SA>
++inline void store_a_regs(thread const uint4 (&ar)[A_IT], threadgroup half* As, uint tid) {
++  #pragma unroll
++  for (int l = 0; l < A_IT; ++l) {
++    uint idx = tid + uint(l) * uint(NTH);
++    uint lm = idx >> 2;
++    uint lk8 = (idx & 3u) << 3;
++    store_t_u4_half(ar[l], As + lk8 * SA, SA, lm);
++  }
++}
++
++template <int BN, int NTH, int B_IT, uint SB, bool B_TRANS>
++struct FastBTileIO;
++
++template <int BN, int NTH, int B_IT, uint SB>
++struct FastBTileIO<BN, NTH, B_IT, SB, true> {
++  static inline void load_regs(
++      device const half* B,
++      uint n_base,
++      uint sb_row,
++      uint kb,
++      uint tid,
++      thread uint4 (&br)[B_IT]) {
++    #pragma unroll
++    for (int l = 0; l < B_IT; ++l) {
++      uint idx = tid + uint(l) * uint(NTH);
++      uint ln = idx >> 2;
++      uint lk8 = (idx & 3u) << 3;
++      br[l] = *(device const uint4*)(B + ulong(n_base + ln) * ulong(sb_row) + ulong(kb + lk8));
++    }
++  }
++  static inline void store_lds(thread const uint4 (&br)[B_IT], threadgroup half* Bs, uint tid) {
++    #pragma unroll
++    for (int l = 0; l < B_IT; ++l) {
++      uint idx = tid + uint(l) * uint(NTH);
++      uint ln = idx >> 2;
++      uint lk8 = (idx & 3u) << 3;
++      store_t_u4_half(br[l], Bs + lk8 * SB, SB, ln);
++    }
++  }
++  static inline void direct_to_lds(
++      device const half* B,
++      uint n_base,
++      uint sb_row,
++      uint kb,
++      uint tid,
++      threadgroup half* Bs) {
++    #pragma unroll
++    for (int l = 0; l < B_IT; ++l) {
++      uint idx = tid + uint(l) * uint(NTH);
++      uint ln = idx >> 2;
++      uint lk8 = (idx & 3u) << 3;
++      uint4 raw = *(device const uint4*)(B + ulong(n_base + ln) * ulong(sb_row) + ulong(kb + lk8));
++      store_t_u4_half(raw, Bs + lk8 * SB, SB, ln);
++    }
++  }
++};
++
++template <int BN, int NTH, int B_IT, uint SB>
++struct FastBTileIO<BN, NTH, B_IT, SB, false> {
++  static inline void load_regs(
++      device const half* B,
++      uint n_base,
++      uint sb_row,
++      uint kb,
++      uint tid,
++      thread uint4 (&br)[B_IT]) {
++    constexpr uint BN8 = uint(BN / 8);
++    #pragma unroll
++    for (int l = 0; l < B_IT; ++l) {
++      uint idx = tid + uint(l) * uint(NTH);
++      uint lk = idx / BN8;
++      uint ln8 = (idx % BN8) << 3;
++      br[l] = *(device const uint4*)(B + ulong(kb + lk) * ulong(sb_row) + ulong(n_base + ln8));
++    }
++  }
++  static inline void store_lds(thread const uint4 (&br)[B_IT], threadgroup half* Bs, uint tid) {
++    constexpr uint BN8 = uint(BN / 8);
++    #pragma unroll
++    for (int l = 0; l < B_IT; ++l) {
++      uint idx = tid + uint(l) * uint(NTH);
++      uint lk = idx / BN8;
++      uint ln8 = (idx % BN8) << 3;
++      *(threadgroup uint4*)(Bs + lk * SB + ln8) = br[l];
++    }
++  }
++  static inline void direct_to_lds(
++      device const half* B,
++      uint n_base,
++      uint sb_row,
++      uint kb,
++      uint tid,
++      threadgroup half* Bs) {
++    constexpr uint BN8 = uint(BN / 8);
++    #pragma unroll
++    for (int l = 0; l < B_IT; ++l) {
++      uint idx = tid + uint(l) * uint(NTH);
++      uint lk = idx / BN8;
++      uint ln8 = (idx % BN8) << 3;
++      *(threadgroup uint4*)(Bs + lk * SB + ln8) =
++          *(device const uint4*)(B + ulong(kb + lk) * ulong(sb_row) + ulong(n_base + ln8));
++    }
++  }
++};
++
++template <int BN, bool B_TRANS, bool CLAMP_M, bool GPF>
++struct FastKLoop;
++
++template <int BN, bool B_TRANS, bool CLAMP_M>
++struct FastKLoop<BN, B_TRANS, CLAMP_M, false> {
++  static inline void run(
++      device const half* A,
++      device const half* B,
++      uint M,
++      uint sa0,
++      uint sb_row,
++      uint m_base,
++      uint n_base,
++      uint kt_count,
++      uint tg_shift,
++      uint tid,
++      uint m0,
++      uint m1,
++      uint n0,
++      uint n1,
++      threadgroup half* As,
++      threadgroup half* Bs,
++      thread float4 (&acc)[8][2]) {
++    constexpr int NTH = (BN / 8) * 8;
++    constexpr int A_IT = (64 * 4) / NTH;
++    constexpr int B_IT = (BN * 4) / NTH;
++    constexpr uint SA = 68u;
++    constexpr uint SB = uint(BN + 4);
++
++    for (uint it = 0u; it < kt_count; ++it) {
++      uint kt = it + tg_shift;
++      if (kt >= kt_count) {
++        kt -= kt_count;
++      }
++      uint kb = kt << 5;
++      #pragma unroll
++      for (int l = 0; l < A_IT; ++l) {
++        uint idx = tid + uint(l) * uint(NTH);
++        uint lm = idx >> 2;
++        uint lk8 = (idx & 3u) << 3;
++        uint gm = CLAMP_M ? min(m_base + lm, M - 1u) : (m_base + lm);
++        uint4 raw = *(device const uint4*)(A + ulong(gm) * ulong(sa0) + ulong(kb + lk8));
++        store_t_u4_half(raw, As + lk8 * SA, SA, lm);
++      }
++      FastBTileIO<BN, NTH, B_IT, SB, B_TRANS>::direct_to_lds(B, n_base, sb_row, kb, tid, Bs);
++      threadgroup_barrier(mem_flags::mem_threadgroup);
++      compute_f8_h4<SA, SB>(acc, As, Bs, m0, m1, n0, n1);
++      threadgroup_barrier(mem_flags::mem_threadgroup);
++    }
++  }
++};
++
++template <int BN, bool B_TRANS, bool CLAMP_M>
++struct FastKLoop<BN, B_TRANS, CLAMP_M, true> {
++  static inline void run(
++      device const half* A,
++      device const half* B,
++      uint M,
++      uint sa0,
++      uint sb_row,
++      uint m_base,
++      uint n_base,
++      uint kt_count,
++      uint tg_shift,
++      uint tid,
++      uint m0,
++      uint m1,
++      uint n0,
++      uint n1,
++      threadgroup half* As,
++      threadgroup half* Bs,
++      thread float4 (&acc)[8][2]) {
++    constexpr int NTH = (BN / 8) * 8;
++    constexpr int A_IT = (64 * 4) / NTH;
++    constexpr int B_IT = (BN * 4) / NTH;
++    constexpr uint SA = 68u;
++    constexpr uint SB = uint(BN + 4);
++
++    uint4 ar[A_IT];
++    uint4 br[B_IT];
++    uint kb0 = tg_shift << 5;
++    load_a_regs<NTH, A_IT, CLAMP_M>(A, m_base, M, sa0, kb0, tid, ar);
++    FastBTileIO<BN, NTH, B_IT, SB, B_TRANS>::load_regs(B, n_base, sb_row, kb0, tid, br);
++    store_a_regs<NTH, A_IT, SA>(ar, As, tid);
++    FastBTileIO<BN, NTH, B_IT, SB, B_TRANS>::store_lds(br, Bs, tid);
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    for (uint it = 1u; it < kt_count; ++it) {
++      uint kt = it + tg_shift;
++      if (kt >= kt_count) {
++        kt -= kt_count;
++      }
++      uint kb = kt << 5;
++      load_a_regs<NTH, A_IT, CLAMP_M>(A, m_base, M, sa0, kb, tid, ar);
++      FastBTileIO<BN, NTH, B_IT, SB, B_TRANS>::load_regs(B, n_base, sb_row, kb, tid, br);
++      compute_f8_h4<SA, SB>(acc, As, Bs, m0, m1, n0, n1);
++      threadgroup_barrier(mem_flags::mem_threadgroup);
++      store_a_regs<NTH, A_IT, SA>(ar, As, tid);
++      FastBTileIO<BN, NTH, B_IT, SB, B_TRANS>::store_lds(br, Bs, tid);
++      threadgroup_barrier(mem_flags::mem_threadgroup);
++    }
++    compute_f8_h4<SA, SB>(acc, As, Bs, m0, m1, n0, n1);
++  }
++};
++
++template <int BN, bool B_TRANS, bool CLAMP_M, bool GST, uint SWIZ, bool GPF>
++inline void gemm_fast_f16_impl(
++    device const half* A,
++    device const half* B,
++    device const half* Cin,
++    device half* C,
++    constant AmdGemmParams& args,
++    threadgroup half* As,
++    threadgroup half* Bs,
++    uint2 tgid_raw,
++    uint2 ntg,
++    uint tid) {
++  constexpr int TX = BN / 8;
++  const uint2 tgid = (SWIZ > 1u) ? amd_gemm::swizzle_tg(tgid_raw, ntg, SWIZ) : tgid_raw;
++  const uint M = uint(args.M);
++  const uint N = uint(args.N);
++  const uint K = uint(args.K);
++  const uint sa0 = uint(args.sa0);
++  const uint sb_row = B_TRANS ? uint(args.sb1) : uint(args.sb0);
++
++  const uint m_base = tgid.y * 64u;
++  const uint n_base = tgid.x * uint(BN);
++
++  uint tx, ty;
++  if (TX == 16) {
++    // 2D 4x8 Wave32 layout reduces per-wave LDS read traffic by 33% on BN=128.
++    uint wid = tid >> 5;
++    uint sl = tid & 31u;
++    tx = (wid & 1u) * 8u + (sl & 7u);
++    ty = (wid >> 1) * 4u + (sl >> 3);
++  } else {
++    tx = tid & 7u;
++    ty = tid >> 3;
++  }
++  const uint m0 = ty * 4u;
++  const uint m1 = m0 + 32u;
++  const uint n0 = tx * 4u;
++  const uint n1 = n0 + uint(BN / 2);
++
++  const uint kt_count = K >> 5;
++  // Group-level K-stagger keeps L2 B reuse across M-strips while breaking pow2 channel conflicts.
++  const uint tg_shift = (GST && kt_count > 1u) ? ((tgid.x * 5u) % kt_count) : 0u;
++
++  float4 acc[8][2];
++  #pragma unroll
++  for (int i = 0; i < 8; ++i) {
++    acc[i][0] = float4(0.0f);
++    acc[i][1] = float4(0.0f);
++  }
++
++  FastKLoop<BN, B_TRANS, CLAMP_M, GPF>::run(
++      A, B, M, sa0, sb_row, m_base, n_base, kt_count, tg_shift,
++      tid, m0, m1, n0, n1, As, Bs, acc);
++
++  const bool has_row_bias = (args.flags & 1u) != 0u;
++  const bool has_beta = (args.flags & 2u) != 0u;
++  const float alpha = args.alpha;
++  const float beta = args.beta;
++
++  float4 bv0 = float4(0.0f);
++  float4 bv1 = float4(0.0f);
++  if (has_row_bias) {
++    const int64_t sc1 = args.sc1;
++    const int64_t b0 = int64_t(n_base + n0) * sc1;
++    const int64_t b1 = int64_t(n_base + n1) * sc1;
++    bv0 = float4(beta) * float4(
++        float(Cin[b0 + 0L * sc1]),
++        float(Cin[b0 + 1L * sc1]),
++        float(Cin[b0 + 2L * sc1]),
++        float(Cin[b0 + 3L * sc1]));
++    bv1 = float4(beta) * float4(
++        float(Cin[b1 + 0L * sc1]),
++        float(Cin[b1 + 1L * sc1]),
++        float(Cin[b1 + 2L * sc1]),
++        float(Cin[b1 + 3L * sc1]));
++  }
++
++  #pragma unroll
++  for (int i = 0; i < 4; ++i) {
++    uint gm0 = m_base + m0 + uint(i);
++    if (!CLAMP_M || gm0 < M) {
++      float4 v0 = fma(float4(alpha), acc[i][0], bv0);
++      float4 v1 = fma(float4(alpha), acc[i][1], bv1);
++      if (has_beta) {
++        const int64_t sc1 = args.sc1;
++        const int64_t bc0 = int64_t(gm0) * args.sc0 + int64_t(n_base + n0) * sc1;
++        const int64_t bc1 = int64_t(gm0) * args.sc0 + int64_t(n_base + n1) * sc1;
++        v0 = fma(
++            float4(beta),
++            float4(
++                float(Cin[bc0 + 0L * sc1]),
++                float(Cin[bc0 + 1L * sc1]),
++                float(Cin[bc0 + 2L * sc1]),
++                float(Cin[bc0 + 3L * sc1])),
++            v0);
++        v1 = fma(
++            float4(beta),
++            float4(
++                float(Cin[bc1 + 0L * sc1]),
++                float(Cin[bc1 + 1L * sc1]),
++                float(Cin[bc1 + 2L * sc1]),
++                float(Cin[bc1 + 3L * sc1])),
++            v1);
++      }
++      const ulong r0 = ulong(gm0) * ulong(N);
++      *(device half4*)(C + r0 + ulong(n_base + n0)) = half4(v0);
++      *(device half4*)(C + r0 + ulong(n_base + n1)) = half4(v1);
++    }
++
++    uint gm1 = m_base + m1 + uint(i);
++    if (!CLAMP_M || gm1 < M) {
++      float4 v0 = fma(float4(alpha), acc[i + 4][0], bv0);
++      float4 v1 = fma(float4(alpha), acc[i + 4][1], bv1);
++      if (has_beta) {
++        const int64_t sc1 = args.sc1;
++        const int64_t bc0 = int64_t(gm1) * args.sc0 + int64_t(n_base + n0) * sc1;
++        const int64_t bc1 = int64_t(gm1) * args.sc0 + int64_t(n_base + n1) * sc1;
++        v0 = fma(
++            float4(beta),
++            float4(
++                float(Cin[bc0 + 0L * sc1]),
++                float(Cin[bc0 + 1L * sc1]),
++                float(Cin[bc0 + 2L * sc1]),
++                float(Cin[bc0 + 3L * sc1])),
++            v0);
++        v1 = fma(
++            float4(beta),
++            float4(
++                float(Cin[bc1 + 0L * sc1]),
++                float(Cin[bc1 + 1L * sc1]),
++                float(Cin[bc1 + 2L * sc1]),
++                float(Cin[bc1 + 3L * sc1])),
++            v1);
++      }
++      const ulong r1 = ulong(gm1) * ulong(N);
++      *(device half4*)(C + r1 + ulong(n_base + n0)) = half4(v0);
++      *(device half4*)(C + r1 + ulong(n_base + n1)) = half4(v1);
++    }
++  }
++}
++
++} // namespace amd_gemm_fast
++
++#define DEFINE_AMD_GEMM_FAST_F16(SUFFIX, BN, BT, CM, GST, SW, PF)        \
++  kernel void amd_gemm_fast_f16_##SUFFIX(                                \
++      device const half* A [[buffer(0)]],                                \
++      device const half* B [[buffer(1)]],                                \
++      device const half* Cin [[buffer(2)]],                              \
++      device half* C [[buffer(3)]],                                      \
++      constant AmdGemmParams& args [[buffer(4)]],                        \
++      uint2 tgid [[threadgroup_position_in_grid]],                       \
++      uint2 ntg [[threadgroups_per_grid]],                               \
++      uint tid [[thread_index_in_threadgroup]]) {                        \
++    threadgroup half As[32 * 68];                                        \
++    threadgroup half Bs[32 * ((BN) + 4)];                                \
++    amd_gemm_fast::gemm_fast_f16_impl<BN, BT, CM, GST, SW, PF>(          \
++        A, B, Cin, C, args, As, Bs, tgid, ntg, tid);                     \
++  }
++
++DEFINE_AMD_GEMM_FAST_F16(64x128_nn, 128, false, false, false, 4u, true)
++DEFINE_AMD_GEMM_FAST_F16(64x128_nt, 128, true, false, true, 4u, true)
++DEFINE_AMD_GEMM_FAST_F16(64x64_nn, 64, false, true, false, 4u, false)
++DEFINE_AMD_GEMM_FAST_F16(64x64_nt, 64, true, true, true, 4u, true)
+diff --git a/aten/src/ATen/native/mps/operations/LinearAlgebra.mm b/aten/src/ATen/native/mps/operations/LinearAlgebra.mm
+--- a/aten/src/ATen/native/mps/operations/LinearAlgebra.mm
++++ b/aten/src/ATen/native/mps/operations/LinearAlgebra.mm
+@@ -883,8 +883,12 @@
+ }
+ 
+ // Custom Metal fp16/bf16 GEMM/GEMV/skinny/Split-K dispatch for discrete AMD GPUs (non-Apple7).
+-// Accumulates in fp32 with one final rounding. Returns true if handled; otherwise callers fall
+-// through to the patch-09 fp32 fallback. PYTORCH_MPS_AMD_GEMM=0 disables these kernels entirely.
++// Accumulates in fp32 with one final rounding by default. Opt-in
++// torch.backends.cuda.matmul.allow_fp16_accumulation = True (the same flag CUDA uses for fp16
++// accumulation; it is backend-agnostic state in at::Context) enables packed half4 accumulation
++// (flushed to fp32 every 8 products) for large fp16 GEMMs.
++// Returns true if handled; otherwise callers fall through to the patch-09 fp32 fallback.
++// PYTORCH_MPS_AMD_GEMM=0 disables these kernels entirely (including fast mode).
+ static bool try_amd_half_gemm(const Tensor& mat1,
+                               const Tensor& mat2,
+                               const Tensor& bias,
+@@ -896,6 +900,7 @@
+   if (!enabled) {
+     return false;
+   }
++  const bool fast_enabled = at::globalContext().allowFP16AccumulationCuBLAS();
+ 
+   const auto dtype = mat1.scalar_type();
+   if ((dtype != kHalf && dtype != kBFloat16) || mat2.scalar_type() != dtype || output.scalar_type() != dtype) {
+@@ -994,6 +999,28 @@
+   AmdGemmParams params{M, N, K, sa0, sa1, sb0, sb1, sc0, sc1, flags, 1u, alpha.toFloat(), beta.toFloat()};
+   const Tensor& cin_buf = has_cin ? bias_ref : mat1;
+ 
++  // 0. Opt-in FAST fp16 path (PYTORCH_MPS_AMD_GEMM_FAST=1, fp16 only, M >= 128, NT/NN aligned).
++  if (fast_enabled && is_f16 && a_fast_ok && b_fast_ok && out_vec4 && M >= 128 && N >= 64 && K >= 64 &&
++      ((N & 63) == 0) && ((K & 31) == 0)) {
++    bool use_128 = false;
++    if (((M & 63) == 0) && ((N & 127) == 0)) {
++      const int64_t ntg_128 = (M >> 6) * (N >> 7);
++      use_128 = b_trans ? (ntg_128 >= 160 || (ntg_128 >= 128 && K > 4096)) : (ntg_128 >= 32);
++    }
++    const int64_t bn = use_128 ? 128 : 64;
++    const NSUInteger nth = use_128 ? 128 : 64;
++    amd_gemm_launch_single(
++        fmt::format("amd_gemm_fast_f16_64x{}_{}", bn, lay),
++        mat1,
++        mat2,
++        cin_buf,
++        output,
++        params,
++        MTLSizeMake(static_cast<NSUInteger>(N / bn), static_cast<NSUInteger>((M + 63) / 64), 1),
++        MTLSizeMake(nth, 1, 1));
++    return true;
++  }
++
+   auto launch_wshare = [&]() {
+     const int64_t mw = std::min<int64_t>((M + 7) / 8, 4);
+     const NSUInteger tg_x = static_cast<NSUInteger>(mw * 32);
+diff --git a/torch/backends/mps/__init__.py b/torch/backends/mps/__init__.py
+--- a/torch/backends/mps/__init__.py
++++ b/torch/backends/mps/__init__.py
+@@ -58,3 +58,24 @@
+     And one ALU can run 24 threads, i.e. one core is capable of executing 3072 threads concurrently.
+     """
+     return torch._C._mps_get_core_count()
++
++
++class _MPSMatmulModule:
++    r"""MPS alias of ``torch.backends.cuda.matmul.allow_fp16_accumulation``.
++
++    Both names read and write the same global flag. When True, large fp16 GEMMs on non-Apple7
++    (AMD) GPUs may accumulate partial sums in fp16, which is faster but less accurate.
++    """
++
++    __slots__ = ()
++
++    @property
++    def allow_fp16_accumulation(self) -> bool:
++        return torch._C._get_cublas_allow_fp16_accumulation()
++
++    @allow_fp16_accumulation.setter
++    def allow_fp16_accumulation(self, value: bool) -> None:
++        torch._C._set_cublas_allow_fp16_accumulation(value)
++
++
++matmul = _MPSMatmulModule()

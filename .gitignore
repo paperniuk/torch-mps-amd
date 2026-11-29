@@ -1,0 +1,23 @@
+# Build outputs and caches
+build/
+dist/
+wheels/
+src/
+*.whl
+*.tar.gz
+*.log
+
+# Python environments
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# macOS metadata
+.DS_Store
+
+# Upstream test runs (scripts/run_upstream_tests.sh)
+test-results/
+
+# Pre-patch tree snapshots used to generate patches
+kernels/amd_gemm/pre*/

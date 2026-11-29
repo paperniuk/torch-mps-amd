@@ -1,0 +1,18 @@
+diff --git a/aten/src/ATen/native/mps/operations/Convolution.mm b/aten/src/ATen/native/mps/operations/Convolution.mm
+index 1a65c454..622a7106 100644
+--- a/aten/src/ATen/native/mps/operations/Convolution.mm
++++ b/aten/src/ATen/native/mps/operations/Convolution.mm
+@@ -684,7 +684,12 @@ static Tensor _mps_convolution_impl(const Tensor& input_t,
+ 
+   // TODO: Remove me when MacOS-14 is no longer supported
+   std::optional<Tensor> output_c;
+-  if (!is_macos_15_plus && is_channels_last) {
++  // Discrete AMD GPUs: MPSGraph mis-writes the strided channels_last output of an NCHW graph
++  // (NCHW input + channels_last weight), so compute contiguously and copy back there too.
++  if (is_channels_last &&
++      (!is_macos_15_plus ||
++       (!is3DConv && input_suggested_layout == kContiguous &&
++        !at::mps::is_apple_family_or_newer(at::mps::AppleGPUFamily::APPLE_7_PLUS)))) {
+     output_c = at::empty_like(output_t, output_t.options().memory_format(kContiguous));
+   }
+ 

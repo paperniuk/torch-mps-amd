@@ -1,0 +1,39 @@
+diff --git a/aten/src/ATen/native/mps/kernels/SortMerge.h b/aten/src/ATen/native/mps/kernels/SortMerge.h
+index 08c78f72..0db9e730 100644
+--- a/aten/src/ATen/native/mps/kernels/SortMerge.h
++++ b/aten/src/ATen/native/mps/kernels/SortMerge.h
+@@ -30,24 +30,24 @@ inline bool sort_compare(T a, T b, bool desc) {
+   return desc ? c10::metal::less(b, a) : c10::metal::less(a, b);
+ }
+ 
++// Both comparators are written branch-free on purpose. With early returns, the
++// Metal compiler for discrete AMD GPUs (RDNA) mis-schedules the comparison against
++// values obtained through simd_shuffle_xor in bitonic_substage, which scrambled
++// stable float sorts (wrong values, not just wrong tie order). Same result otherwise.
+ template <bool STABLE, typename T, typename IdxT, ::metal::enable_if_t<STABLE, bool> = true>
+ inline bool bitonic_lt(T vi, IdxT ii, T vp, IdxT ip, bool /*i_am_low*/, bool desc) {
+-  if (sort_compare(vi, vp, desc))
+-    return true;
+-  if (sort_compare(vp, vi, desc))
+-    return false;
+-  return ii < ip;
++  const bool lt = sort_compare(vi, vp, desc);
++  const bool gt = sort_compare(vp, vi, desc);
++  return lt | (!gt & (ii < ip));
+ }
+ 
+ template <bool STABLE, typename T, typename IdxT, ::metal::enable_if_t<!STABLE, bool> = true>
+ inline bool bitonic_lt(T vi, IdxT ii, T vp, IdxT ip, bool /*i_am_low*/, bool desc) {
+   // Tie-break by index: padding's sentinel ~0 (the largest index) sorts last,
+   // so its out-of-range index never leaks into the output.
+-  if (sort_compare(vi, vp, desc))
+-    return true;
+-  if (sort_compare(vp, vi, desc))
+-    return false;
+-  return ii < ip;
++  const bool lt = sort_compare(vi, vp, desc);
++  const bool gt = sort_compare(vp, vi, desc);
++  return lt | (!gt & (ii < ip));
+ }
+ 
+ // Padding value for out-of-range slots. Chosen to sort to the end of the

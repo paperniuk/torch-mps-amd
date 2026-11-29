@@ -1,0 +1,210 @@
+diff --git a/aten/src/ATen/native/mps/kernels/Indexing.metal b/aten/src/ATen/native/mps/kernels/Indexing.metal
+index 705bd423..018cd5de 100644
+--- a/aten/src/ATen/native/mps/kernels/Indexing.metal
++++ b/aten/src/ATen/native/mps/kernels/Indexing.metal
+@@ -792,7 +792,8 @@ kernel void count_nonzero_prefix_sum(
+   // Inclusive prefix sum within SIMD group using shuffle
+   int val = flag;
+   for (uint offset = 1; offset < simdgroup_size; offset <<= 1) {
+-    int other = simd_shuffle_and_fill_up(val, 0, static_cast<ushort>(offset));
++    int shuffled = simd_shuffle_up(val, static_cast<ushort>(offset));
++    int other = (simd_lane_id >= offset) ? shuffled : 0;
+     val += other;
+   }
+ 
+@@ -818,11 +819,12 @@ kernel void count_nonzero_prefix_sum(
+     int sg_val =
+         (simd_lane_id < num_simds) ? simdgroup_totals[simd_lane_id] : 0;
+     for (uint offset = 1; offset < simdgroup_size; offset <<= 1) {
+-      int other =
+-          simd_shuffle_and_fill_up(sg_val, 0, static_cast<ushort>(offset));
++      int sg_shuffled = simd_shuffle_up(sg_val, static_cast<ushort>(offset));
++      int other = (simd_lane_id >= offset) ? sg_shuffled : 0;
+       sg_val += other;
+     }
+-    int exclusive = simd_shuffle_and_fill_up(sg_val, 0, static_cast<ushort>(1));
++    int sg_ex_shuffled = simd_shuffle_up(sg_val, static_cast<ushort>(1));
++    int exclusive = (simd_lane_id >= 1u) ? sg_ex_shuffled : 0;
+     simdgroup_offsets[simd_lane_id] = exclusive;
+   }
+   threadgroup_barrier(mem_flags::mem_threadgroup);
+@@ -867,7 +869,8 @@ kernel void prefix_sum_blocks(
+   // Parallel inclusive prefix sum of chunk_totals across threads
+   int val = chunk_total;
+   for (uint offset = 1; offset < simdgroup_size; offset <<= 1) {
+-    int other = simd_shuffle_and_fill_up(val, 0, static_cast<ushort>(offset));
++    int shuffled = simd_shuffle_up(val, static_cast<ushort>(offset));
++    int other = (simd_lane_id >= offset) ? shuffled : 0;
+     val += other;
+   }
+ 
+@@ -889,11 +892,12 @@ kernel void prefix_sum_blocks(
+     int sg_val =
+         (simd_lane_id < num_simds) ? simdgroup_totals[simd_lane_id] : 0;
+     for (uint offset = 1; offset < simdgroup_size; offset <<= 1) {
+-      int other =
+-          simd_shuffle_and_fill_up(sg_val, 0, static_cast<ushort>(offset));
++      int sg_shuffled = simd_shuffle_up(sg_val, static_cast<ushort>(offset));
++      int other = (simd_lane_id >= offset) ? sg_shuffled : 0;
+       sg_val += other;
+     }
+-    int exclusive = simd_shuffle_and_fill_up(sg_val, 0, static_cast<ushort>(1));
++    int sg_ex_shuffled = simd_shuffle_up(sg_val, static_cast<ushort>(1));
++    int exclusive = (simd_lane_id >= 1u) ? sg_ex_shuffled : 0;
+     simdgroup_offsets[simd_lane_id] = exclusive;
+   }
+   threadgroup_barrier(mem_flags::mem_threadgroup);
+diff --git a/aten/src/ATen/native/mps/kernels/ScanKernel.metal b/aten/src/ATen/native/mps/kernels/ScanKernel.metal
+index b519b6d8..bc4eb240 100644
+--- a/aten/src/ATen/native/mps/kernels/ScanKernel.metal
++++ b/aten/src/ATen/native/mps/kernels/ScanKernel.metal
+@@ -30,16 +30,26 @@ C10_METAL_CONSTEXPR auto simd_size = c10::metal::simdgroup_size;
+ // Original work is licensed under MIT License:
+ // https://github.com/ml-explore/mlx/blob/main/LICENSE
+ 
+-inline int64_t simd_shuffle_and_fill_up(
++template <typename T>
++inline T compat_simd_shuffle_and_fill_up(T data, T filling, uint16_t delta) {
++  T shuffled = metal::simd_shuffle_up(data, delta);
++  uint lane = metal::simd_prefix_exclusive_sum(1u);
++  return (lane >= delta) ? shuffled : filling;
++}
++
++inline int64_t compat_simd_shuffle_and_fill_up(
+     int64_t data,
+     int64_t filling,
+     uint16_t delta) {
+-  return as_type<int64_t>(metal::simd_shuffle_and_fill_up(
++  return as_type<int64_t>(compat_simd_shuffle_and_fill_up(
+       as_type<uint2>(data), as_type<uint2>(filling), delta));
+ }
+ 
+-inline bool simd_shuffle_and_fill_up(bool data, bool filling, uint16_t delta) {
+-  return simd_shuffle_and_fill_up(
++inline bool compat_simd_shuffle_and_fill_up(
++    bool data,
++    bool filling,
++    uint16_t delta) {
++  return compat_simd_shuffle_and_fill_up(
+       static_cast<uint32_t>(data), static_cast<uint32_t>(filling), delta);
+ }
+ 
+@@ -56,14 +66,14 @@ inline bool simd_shuffle(bool data, uint16_t lane) {
+ template <typename Op, typename acc_t>
+ inline acc_t simd_scan(Op op, acc_t x) {
+   for (int i = 1; i <= 16; i *= 2) {
+-    x = op(x, simd_shuffle_and_fill_up(x, Op::init, i));
++    x = op(x, compat_simd_shuffle_and_fill_up(x, Op::init, i));
+   }
+   return x;
+ }
+ 
+ template <typename Op, typename acc_t>
+ inline acc_t simd_exclusive_scan(Op op, acc_t x) {
+-  return simd_shuffle_and_fill_up(simd_scan(op, x), Op::init, 1);
++  return compat_simd_shuffle_and_fill_up(simd_scan(op, x), Op::init, 1);
+ }
+ 
+ template <typename T, typename acc_t = accum_t<T>>
+@@ -121,13 +131,13 @@ inline ValueIndexPair<T, acc_t> make_pair(acc_t v, int64_t i) {
+ }
+ 
+ template <typename T, typename acc_t>
+-inline ValueIndexPair<T, acc_t> simd_shuffle_and_fill_up(
++inline ValueIndexPair<T, acc_t> compat_simd_shuffle_and_fill_up(
+     ValueIndexPair<T, acc_t> data,
+     ValueIndexPair<T, acc_t> filling,
+     uint16_t delta) {
+   return make_pair<T, acc_t>(
+-      simd_shuffle_and_fill_up(data.value, filling.value, delta),
+-      simd_shuffle_and_fill_up(data.index, filling.index, delta));
++      compat_simd_shuffle_and_fill_up(data.value, filling.value, delta),
++      compat_simd_shuffle_and_fill_up(data.index, filling.index, delta));
+ }
+ 
+ // Value/index SIMD scan shared by cummin and cummax; the op supplies get_init()
+@@ -137,7 +147,7 @@ template <typename Op, typename T, typename acc_t>
+ inline ValueIndexPair<T, acc_t> simd_scan(Op op, ValueIndexPair<T, acc_t> x) {
+   ValueIndexPair<T, acc_t> init = op.get_init();
+   for (int i = 1; i <= 16; i *= 2) {
+-    x = op(x, simd_shuffle_and_fill_up(x, init, i));
++    x = op(x, compat_simd_shuffle_and_fill_up(x, init, i));
+   }
+   return x;
+ }
+@@ -146,7 +156,7 @@ template <typename Op, typename T, typename acc_t>
+ inline ValueIndexPair<T, acc_t> simd_exclusive_scan(
+     Op op,
+     ValueIndexPair<T, acc_t> x) {
+-  return simd_shuffle_and_fill_up(simd_scan(op, x), op.get_init(), 1);
++  return compat_simd_shuffle_and_fill_up(simd_scan(op, x), op.get_init(), 1);
+ }
+ 
+ template <typename T, typename acc_t = accum_t<T>>
+diff --git a/c10/metal/reduction_utils.h b/c10/metal/reduction_utils.h
+index 9a25adc3..5993c364 100644
+--- a/c10/metal/reduction_utils.h
++++ b/c10/metal/reduction_utils.h
+@@ -39,12 +39,24 @@ inline ::metal::
+   return T(::metal::simd_product(detail::simd_type_t<T>(val)));
+ }
+ 
++// Emulate simd_shuffle_and_fill_down using simd_shuffle_down + simd_prefix_exclusive_sum
++// because AMD Metal SC compiler on macOS Intel/AMD does not implement simd_shuffle_and_fill_down.
++namespace detail {
++template <typename T>
++inline T compat_simd_shuffle_and_fill_down(T val, T fill, ushort delta) {
++  T shuffled = ::metal::simd_shuffle_down(val, delta);
++  uint active_count = ::metal::simd_sum(1u);
++  uint lane = ::metal::simd_prefix_exclusive_sum(1u);
++  return (lane + delta < active_count) ? shuffled : fill;
++}
++} // namespace detail
++
+ // Complex product reduction via shuffle, using c10::metal::mul for (a+bi)(c+di)
+-// Uses simd_shuffle_and_fill_down with identity (1+0i) for inactive lanes.
++// Uses compat_simd_shuffle_and_fill_down with identity (1+0i) for inactive lanes.
+ inline float2 simd_prod(float2 val) {
+   for (ushort i = simdgroup_size / 2; i > 0; i /= 2) {
+     val = c10::metal::mul(
+-        val, ::metal::simd_shuffle_and_fill_down(val, float2(1, 0), i));
++        val, detail::compat_simd_shuffle_and_fill_down(val, float2(1, 0), i));
+   }
+   return val;
+ }
+@@ -113,7 +125,7 @@ template <typename T>
+ inline ::metal::enable_if_t<::metal::is_same_v<T, long>, T> simd_sum(T val) {
+   for (ushort i = simdgroup_size / 2; i > 0; i /= 2) {
+     val += as_type<T>(
+-        ::metal::simd_shuffle_and_fill_down(as_type<int2>(val), int2(0), i));
++        detail::compat_simd_shuffle_and_fill_down(as_type<int2>(val), int2(0), i));
+   }
+   return simd_broadcast(val, 0);
+ }
+@@ -122,7 +134,7 @@ template <typename T>
+ inline ::metal::enable_if_t<::metal::is_same_v<T, long>, T> simd_prod(T val) {
+   for (ushort i = simdgroup_size / 2; i > 0; i /= 2) {
+     val *= as_type<T>(
+-        ::metal::simd_shuffle_and_fill_down(as_type<int2>(val), int2(0), i));
++        detail::compat_simd_shuffle_and_fill_down(as_type<int2>(val), int2(0), i));
+   }
+   return simd_broadcast(val, 0);
+ }
+@@ -142,7 +154,7 @@ inline ::metal::enable_if_t<::metal::is_same_v<T, long>, T> simd_max(T val) {
+     val = ::metal::max(
+         val,
+         as_type<T>(
+-            ::metal::simd_shuffle_and_fill_down(as_type<int2>(val), fill, i)));
++            detail::compat_simd_shuffle_and_fill_down(as_type<int2>(val), fill, i)));
+   }
+   return simd_broadcast(val, 0);
+ }
+@@ -154,7 +166,7 @@ inline ::metal::enable_if_t<::metal::is_same_v<T, long>, T> simd_min(T val) {
+     val = ::metal::min(
+         val,
+         as_type<T>(
+-            ::metal::simd_shuffle_and_fill_down(as_type<int2>(val), fill, i)));
++            detail::compat_simd_shuffle_and_fill_down(as_type<int2>(val), fill, i)));
+   }
+   return simd_broadcast(val, 0);
+ }

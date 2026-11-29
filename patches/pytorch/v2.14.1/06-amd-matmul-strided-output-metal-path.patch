@@ -1,0 +1,47 @@
+diff --git a/aten/src/ATen/native/mps/operations/LinearAlgebra.mm b/aten/src/ATen/native/mps/operations/LinearAlgebra.mm
+index 25fc6f37..3242257e 100644
+--- a/aten/src/ATen/native/mps/operations/LinearAlgebra.mm
++++ b/aten/src/ATen/native/mps/operations/LinearAlgebra.mm
+@@ -541,10 +541,11 @@ bool use_metal_mm(const Tensor& self, const Tensor& other, const Tensor& output)
+   if (always_use_metal || c10::isIntegralType(self.scalar_type(), true)) {
+     return true;
+   }
+-  // MPSGraph mis-writes a non-contiguous output before macOS 26; the metal
+-  // kernels honor the output strides.
+-  static const bool is_macos_26_0_or_newer = is_macos_at_least(MacOSVersion::MACOS_26_0);
+-  if (!output.is_contiguous() && !is_macos_26_0_or_newer) {
++  // MPSGraph mis-writes a non-contiguous output before macOS 26, and still does on
++  // discrete AMD GPUs on macOS 26; the metal kernels honor the output strides.
++  static const bool mpsgraph_strided_out_ok =
++      is_macos_at_least(MacOSVersion::MACOS_26_0) && is_apple_family_or_newer(AppleGPUFamily::APPLE_7_PLUS);
++  if (!output.is_contiguous() && !mpsgraph_strided_out_ok) {
+     return true;
+   }
+   // Before macOS 15, an output with a storage offset is gathered into a
+@@ -1072,7 +1073,9 @@ static Tensor& mm_out_mps_impl(const Tensor& self, const Tensor& other, Tensor&
+     // inputs on macOS < 26.4 (only every 16th row is computed). Contiguify such tensors
+     // by disabling the strided API so they go through the gather/clone path first.
+     // See https://github.com/pytorch/pytorch/issues/180201
+-    static const bool is_macOS_26_4_or_newer = is_macos_at_least(MacOSVersion::MACOS_26_4);
++    // The macOS 26.4 fix is not present in the discrete AMD MPSGraph backend.
++    static const bool is_macOS_26_4_or_newer =
++        is_macos_at_least(MacOSVersion::MACOS_26_4) && is_apple_family_or_newer(AppleGPUFamily::APPLE_7_PLUS);
+     auto hasZeroStride = [](const Tensor& t) {
+       return std::ranges::any_of(t.strides(), [](auto s) { return s == 0; });
+     };
+@@ -1492,10 +1495,11 @@ static Tensor& bmm_out_mps_impl(const Tensor& batch1, const Tensor& batch2, Tens
+     return do_metal_bmm(batch1, batch2, result);
+   }
+ 
+-  // MPSGraph mis-writes a non-contiguous output before macOS 26; the metal
+-  // kernel honors the output strides.
+-  static const bool is_macos_26_0_or_newer = is_macos_at_least(MacOSVersion::MACOS_26_0);
+-  if (!result.is_contiguous() && !is_macos_26_0_or_newer) {
++  // MPSGraph mis-writes a non-contiguous output before macOS 26, and still does on
++  // discrete AMD GPUs on macOS 26; the metal kernel honors the output strides.
++  static const bool mpsgraph_strided_out_ok =
++      is_macos_at_least(MacOSVersion::MACOS_26_0) && is_apple_family_or_newer(AppleGPUFamily::APPLE_7_PLUS);
++  if (!result.is_contiguous() && !mpsgraph_strided_out_ok) {
+     return do_metal_bmm(batch1, batch2, result);
+   }
+   // Same pre-macOS-15 crack as use_metal_mm: an output with a storage offset

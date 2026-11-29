@@ -1,0 +1,20 @@
+--- a/aten/src/ATen/native/mps/operations/Linear.mm
++++ b/aten/src/ATen/native/mps/operations/Linear.mm
+@@ -353,6 +353,17 @@
+                                                        const Tensor& grad_output,
+                                                        const Tensor& weight,
+                                                        std::array<bool, 3> output_mask) {
++  // A 1-D weight is out_features == 1 with the trailing output dim squeezed (see _mps_linear). Restore both,
++  // otherwise the gradient matmuls get a vector operand (or a 0-dim grad_output) and throw; then drop the
++  // dim from grad_weight again (grad_bias keeps shape [1], which autograd sums to the bias shape).
++  if (weight.dim() == 1) {
++    auto grads = mps_linear_backward(input, grad_output.unsqueeze(-1), weight.unsqueeze(0), output_mask);
++    auto& grad_weight_2d = std::get<1>(grads);
++    if (grad_weight_2d.defined()) {
++      grad_weight_2d = grad_weight_2d.squeeze(0);
++    }
++    return grads;
++  }
+   Tensor grad_input, grad_weight, grad_bias;
+   if (output_mask[0]) {
+     grad_input = _mps_linear_backward_input(input.sizes(), grad_output, weight);

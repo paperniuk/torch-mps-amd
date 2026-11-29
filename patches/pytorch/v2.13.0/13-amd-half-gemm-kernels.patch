@@ -1,0 +1,2452 @@
+diff --git a/aten/src/ATen/native/mps/kernels/AmdGemm.h b/aten/src/ATen/native/mps/kernels/AmdGemm.h
+new file mode 100644
+--- /dev/null
++++ b/aten/src/ATen/native/mps/kernels/AmdGemm.h
+@@ -0,0 +1,27 @@
++#pragma once
++#include <c10/metal/common.h>
++#ifndef __METAL__
++#include <cstdint>
++#endif
++
++// Parameter block shared between LinearAlgebra.mm and AmdGemm.metal.
++// flags bits:
++//   bit 0 (1): has_row_bias (beta != 0 and sc0 == 0; Cin broadcast along M)
++//   bit 1 (2): has_beta     (beta != 0 and sc0 != 0; 2-D Cin)
++//   bit 2 (4): a_trans      (sa0 == 1 && M > 1 && sa1 != 1)
++//   bit 3 (8): b_trans      (sb0 == 1 && (N == 1 || sb1 != 1))
++struct AmdGemmParams {
++  int64_t M;
++  int64_t N;
++  int64_t K;
++  int64_t sa0;
++  int64_t sa1;
++  int64_t sb0;
++  int64_t sb1;
++  int64_t sc0;
++  int64_t sc1;
++  uint32_t flags;
++  uint32_t sk_splits;
++  float alpha;
++  float beta;
++};
+diff --git a/aten/src/ATen/native/mps/kernels/AmdGemm.metal b/aten/src/ATen/native/mps/kernels/AmdGemm.metal
+new file mode 100644
+--- /dev/null
++++ b/aten/src/ATen/native/mps/kernels/AmdGemm.metal
+@@ -0,0 +1,1945 @@
++#include <ATen/native/mps/kernels/AmdGemm.h>
++#include <metal_simdgroup>
++#include <metal_stdlib>
++
++using namespace metal;
++
++namespace amd_gemm {
++
++// Exact IEEE-754 RNE bfloat16 conversion (handles NaN, Inf, ties-to-even).
++inline float bf16_to_float(ushort x) {
++  return as_type<float>(uint(x) << 16);
++}
++
++inline float2 bf16_u1_to_f2(uint raw) {
++  return float2(as_type<float>(raw << 16), as_type<float>(raw & 0xFFFF0000u));
++}
++
++inline float4 bf16_u2_to_f4(uint2 raw) {
++  return float4(
++      as_type<float>(raw.x << 16),
++      as_type<float>(raw.x & 0xFFFF0000u),
++      as_type<float>(raw.y << 16),
++      as_type<float>(raw.y & 0xFFFF0000u));
++}
++
++inline ushort float_to_bf16(float v) {
++  uint u = as_type<uint>(v);
++  if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
++    return ushort((u >> 16) | 0x0040u);
++  }
++  uint rb = 0x7FFFu + ((u >> 16) & 1u);
++  return ushort((u + rb) >> 16);
++}
++
++template <typename T>
++struct ElemTraits;
++
++template <>
++struct ElemTraits<half> {
++  static inline float load_f32(device const half* p, int64_t idx) {
++    return float(p[idx]);
++  }
++  static inline void unpack_u4(uint4 raw, thread float4& lo, thread float4& hi) {
++    lo = float4(as_type<half4>(raw.xy));
++    hi = float4(as_type<half4>(raw.zw));
++  }
++  static inline float4 lds_load4_f32(threadgroup const ushort* p) {
++    return float4(*(threadgroup const half4*)(p));
++  }
++  static inline float2 lds_load2_f32(threadgroup const ushort* p) {
++    return float2(*(threadgroup const half2*)(p));
++  }
++  static inline void store_f32(device half* p, int64_t idx, float v) {
++    p[idx] = half(v);
++  }
++  static inline void store4_f32(
++      device half* p,
++      ulong idx,
++      float v0,
++      float v1,
++      float v2,
++      float v3) {
++    *(device half4*)(p + idx) = half4(half(v0), half(v1), half(v2), half(v3));
++  }
++};
++
++template <>
++struct ElemTraits<ushort> {
++  static inline float load_f32(device const ushort* p, int64_t idx) {
++    return bf16_to_float(p[idx]);
++  }
++  static inline void unpack_u4(uint4 raw, thread float4& lo, thread float4& hi) {
++    lo = bf16_u2_to_f4(raw.xy);
++    hi = bf16_u2_to_f4(raw.zw);
++  }
++  static inline float4 lds_load4_f32(threadgroup const ushort* p) {
++    return bf16_u2_to_f4(*(threadgroup const uint2*)(p));
++  }
++  static inline float2 lds_load2_f32(threadgroup const ushort* p) {
++    return bf16_u1_to_f2(*(threadgroup const uint*)(p));
++  }
++  static inline void store_f32(device ushort* p, int64_t idx, float v) {
++    p[idx] = float_to_bf16(v);
++  }
++  static inline void store4_f32(
++      device ushort* p,
++      ulong idx,
++      float v0,
++      float v1,
++      float v2,
++      float v3) {
++    *(device ushort4*)(p + idx) = ushort4(
++        float_to_bf16(v0),
++        float_to_bf16(v1),
++        float_to_bf16(v2),
++        float_to_bf16(v3));
++  }
++};
++
++// Swizzle 2-D threadgroup coordinates in M-strips for L2 cache locality.
++inline uint2 swizzle_tg(uint2 tgid, uint2 ntg, uint group_m) {
++  uint linear = tgid.y * ntg.x + tgid.x;
++  uint group_size = group_m * ntg.x;
++  uint group_id = linear / group_size;
++  uint first_m = group_id * group_m;
++  uint cur_group_m = min(group_m, ntg.y - first_m);
++  uint in_group = linear - group_id * group_size;
++  uint my = first_m + (in_group % cur_group_m);
++  uint mx = in_group / cur_group_m;
++  return uint2(mx, my);
++}
++
++inline void store_t_u4_lds(
++    uint4 raw,
++    threadgroup ushort* dst,
++    uint stride,
++    uint col) {
++  ushort4 lo = as_type<ushort4>(raw.xy);
++  ushort4 hi = as_type<ushort4>(raw.zw);
++  dst[0u * stride + col] = lo.x;
++  dst[1u * stride + col] = lo.y;
++  dst[2u * stride + col] = lo.z;
++  dst[3u * stride + col] = lo.w;
++  dst[4u * stride + col] = hi.x;
++  dst[5u * stride + col] = hi.y;
++  dst[6u * stride + col] = hi.z;
++  dst[7u * stride + col] = hi.w;
++}
++
++template <int N>
++struct RegVec;
++
++template <>
++struct RegVec<2> {
++  float2 v0;
++  template <typename T>
++  inline void load(threadgroup const ushort* base, uint o0, uint) {
++    v0 = ElemTraits<T>::lds_load2_f32(base + o0);
++  }
++  inline void unpack(thread float (&out)[2]) const {
++    out[0] = v0.x;
++    out[1] = v0.y;
++  }
++};
++
++template <>
++struct RegVec<4> {
++  float4 v0;
++  template <typename T>
++  inline void load(threadgroup const ushort* base, uint o0, uint) {
++    v0 = ElemTraits<T>::lds_load4_f32(base + o0);
++  }
++  inline void unpack(thread float (&out)[4]) const {
++    out[0] = v0.x;
++    out[1] = v0.y;
++    out[2] = v0.z;
++    out[3] = v0.w;
++  }
++};
++
++template <>
++struct RegVec<8> {
++  float4 v0;
++  float4 v1;
++  template <typename T>
++  inline void load(threadgroup const ushort* base, uint o0, uint o1) {
++    v0 = ElemTraits<T>::lds_load4_f32(base + o0);
++    v1 = ElemTraits<T>::lds_load4_f32(base + o1);
++  }
++  inline void unpack(thread float (&out)[8]) const {
++    out[0] = v0.x;
++    out[1] = v0.y;
++    out[2] = v0.z;
++    out[3] = v0.w;
++    out[4] = v1.x;
++    out[5] = v1.y;
++    out[6] = v1.z;
++    out[7] = v1.w;
++  }
++};
++
++template <typename T, int BM, int BN, int BK, int TM, int TN, bool USE_PF>
++struct ComputeTile;
++
++template <typename T, int BM, int BN, int BK, int TM, int TN>
++struct ComputeTile<T, BM, BN, BK, TM, TN, false> {
++  static inline void run(
++      thread float (&acc)[TM][TN],
++      threadgroup const ushort* As,
++      threadgroup const ushort* Bs,
++      uint m0,
++      uint m1,
++      uint n0,
++      uint n1) {
++    constexpr uint SA = uint(BM + 8);
++    constexpr uint SB = uint(BN + 8);
++    #pragma unroll
++    for (int k = 0; k < BK; ++k) {
++      RegVec<TM> ra;
++      RegVec<TN> rb;
++      ra.template load<T>(As + uint(k) * SA, m0, m1);
++      rb.template load<T>(Bs + uint(k) * SB, n0, n1);
++      float av[TM];
++      float bv[TN];
++      ra.unpack(av);
++      rb.unpack(bv);
++      #pragma unroll
++      for (int i = 0; i < TM; ++i) {
++        #pragma unroll
++        for (int j = 0; j < TN; ++j) {
++          acc[i][j] = fma(av[i], bv[j], acc[i][j]);
++        }
++      }
++    }
++  }
++};
++
++template <typename T, int BM, int BN, int BK, int TM, int TN>
++struct ComputeTile<T, BM, BN, BK, TM, TN, true> {
++  static inline void run(
++      thread float (&acc)[TM][TN],
++      threadgroup const ushort* As,
++      threadgroup const ushort* Bs,
++      uint m0,
++      uint m1,
++      uint n0,
++      uint n1) {
++    constexpr uint SA = uint(BM + 8);
++    constexpr uint SB = uint(BN + 8);
++    RegVec<TM> ra_c;
++    RegVec<TN> rb_c;
++    ra_c.template load<T>(As, m0, m1);
++    rb_c.template load<T>(Bs, n0, n1);
++    #pragma unroll
++    for (int k = 0; k < BK; ++k) {
++      RegVec<TM> ra_n;
++      RegVec<TN> rb_n;
++      if (k + 1 < BK) {
++        ra_n.template load<T>(As + uint(k + 1) * SA, m0, m1);
++        rb_n.template load<T>(Bs + uint(k + 1) * SB, n0, n1);
++      }
++      float av[TM];
++      float bv[TN];
++      ra_c.unpack(av);
++      rb_c.unpack(bv);
++      #pragma unroll
++      for (int i = 0; i < TM; ++i) {
++        #pragma unroll
++        for (int j = 0; j < TN; ++j) {
++          acc[i][j] = fma(av[i], bv[j], acc[i][j]);
++        }
++      }
++      if (k + 1 < BK) {
++        ra_c = ra_n;
++        rb_c = rb_n;
++      }
++    }
++  }
++};
++
++// ============================================================================
++// GEMV Design 1 (FAST PATH): amd_gemv_simd_fast
++// 1 Wave32 per row, 2x K-unrolled 16B uint4 loads, 512B per-row K-stagger.
++// ============================================================================
++
++template <typename T, int MC>
++inline void gemv_simd_fast_impl(
++    device const uint4* A_u4,
++    device const uint4* B_u4,
++    device const T* Cin,
++    device T* C,
++    constant AmdGemmParams& args,
++    uint tgid_x,
++    uint sl,
++    uint sid,
++    uint spt) {
++  const uint N = uint(args.N);
++  const uint nr = tgid_x * spt + sid;
++  if (nr >= N) {
++    return;
++  }
++
++  const uint K_vec = uint(args.K >> 3);
++  const uint sa0_u4 = uint(args.sa0 >> 3);
++  const uint sb1_u4 = uint(args.sb1 >> 3);
++  const bool has_row_bias = (args.flags & 1u) != 0u;
++  const bool has_beta = (args.flags & 2u) != 0u;
++  const float alpha = args.alpha;
++  const float beta = args.beta;
++
++  device const uint4* w = B_u4 + ulong(nr) * ulong(sb1_u4);
++  const uint shift = (K_vec >= 512u) ? ((nr & 15u) * 32u) : 0u;
++
++  float4 acc[MC];
++  #pragma unroll
++  for (int m = 0; m < MC; ++m) {
++    acc[m] = float4(0.0f);
++  }
++
++  uint kv = sl;
++  for (; kv + 32u < K_vec; kv += 64u) {
++    uint k0 = kv + shift;
++    if (k0 >= K_vec) {
++      k0 -= K_vec;
++    }
++    uint k1 = kv + 32u + shift;
++    if (k1 >= K_vec) {
++      k1 -= K_vec;
++    }
++    uint4 w0 = w[k0];
++    uint4 w1 = w[k1];
++    uint4 x0[MC];
++    uint4 x1[MC];
++    #pragma unroll
++    for (int m = 0; m < MC; ++m) {
++      x0[m] = A_u4[uint(m) * sa0_u4 + k0];
++      x1[m] = A_u4[uint(m) * sa0_u4 + k1];
++    }
++    float4 w0lo, w0hi, w1lo, w1hi;
++    ElemTraits<T>::unpack_u4(w0, w0lo, w0hi);
++    ElemTraits<T>::unpack_u4(w1, w1lo, w1hi);
++    #pragma unroll
++    for (int m = 0; m < MC; ++m) {
++      float4 xlo, xhi;
++      ElemTraits<T>::unpack_u4(x0[m], xlo, xhi);
++      acc[m] = fma(xlo, w0lo, acc[m]);
++      acc[m] = fma(xhi, w0hi, acc[m]);
++      ElemTraits<T>::unpack_u4(x1[m], xlo, xhi);
++      acc[m] = fma(xlo, w1lo, acc[m]);
++      acc[m] = fma(xhi, w1hi, acc[m]);
++    }
++  }
++  for (; kv < K_vec; kv += 32u) {
++    uint k0 = kv + shift;
++    if (k0 >= K_vec) {
++      k0 -= K_vec;
++    }
++    float4 wlo, whi;
++    ElemTraits<T>::unpack_u4(w[k0], wlo, whi);
++    #pragma unroll
++    for (int m = 0; m < MC; ++m) {
++      float4 xlo, xhi;
++      ElemTraits<T>::unpack_u4(A_u4[uint(m) * sa0_u4 + k0], xlo, xhi);
++      acc[m] = fma(xlo, wlo, acc[m]);
++      acc[m] = fma(xhi, whi, acc[m]);
++    }
++  }
++
++  const float bval = (has_row_bias && sl == 0u)
++      ? (beta * ElemTraits<T>::load_f32(Cin, int64_t(nr) * args.sc1))
++      : 0.0f;
++  #pragma unroll
++  for (int m = 0; m < MC; ++m) {
++    float s = simd_sum((acc[m].x + acc[m].y) + (acc[m].z + acc[m].w));
++    if (sl == 0u) {
++      float val = alpha * s;
++      if (has_row_bias) {
++        val += bval;
++      } else if (has_beta) {
++        val += beta *
++            ElemTraits<T>::load_f32(
++                Cin, int64_t(m) * args.sc0 + int64_t(nr) * args.sc1);
++      }
++      ElemTraits<T>::store_f32(C, int64_t(m) * int64_t(N) + int64_t(nr), val);
++    }
++  }
++}
++
++// ============================================================================
++// GEMV Design 1 (GENERAL PATH): odd K, unaligned offsets, transposed A
++// ============================================================================
++
++template <typename T, int MC>
++inline void gemv_simd_gen_impl(
++    device const T* A,
++    device const T* B,
++    device const T* Cin,
++    device T* C,
++    constant AmdGemmParams& args,
++    uint tgid_x,
++    uint sl,
++    uint sid,
++    uint spt) {
++  const int64_t N = args.N;
++  const int64_t K = args.K;
++  const int64_t nr = int64_t(tgid_x * spt + sid);
++  if (nr >= N) {
++    return;
++  }
++
++  const int64_t sa0 = args.sa0;
++  const int64_t sa1 = args.sa1;
++  const int64_t sb1 = args.sb1;
++  const bool has_row_bias = (args.flags & 1u) != 0u;
++  const bool has_beta = (args.flags & 2u) != 0u;
++  const float alpha = args.alpha;
++  const float beta = args.beta;
++
++  float acc[MC];
++  #pragma unroll
++  for (int m = 0; m < MC; ++m) {
++    acc[m] = 0.0f;
++  }
++
++  for (int64_t k = int64_t(sl); k < K; k += 32L) {
++    float wv = ElemTraits<T>::load_f32(B, nr * sb1 + k);
++    #pragma unroll
++    for (int m = 0; m < MC; ++m) {
++      float xv = ElemTraits<T>::load_f32(A, int64_t(m) * sa0 + k * sa1);
++      acc[m] = fma(xv, wv, acc[m]);
++    }
++  }
++
++  const float bval = (has_row_bias && sl == 0u)
++      ? (beta * ElemTraits<T>::load_f32(Cin, nr * args.sc1))
++      : 0.0f;
++  #pragma unroll
++  for (int m = 0; m < MC; ++m) {
++    float s = simd_sum(acc[m]);
++    if (sl == 0u) {
++      float val = alpha * s;
++      if (has_row_bias) {
++        val += bval;
++      } else if (has_beta) {
++        val += beta * ElemTraits<T>::load_f32(Cin, int64_t(m) * args.sc0 + nr * args.sc1);
++      }
++      ElemTraits<T>::store_f32(C, int64_t(m) * N + nr, val);
++    }
++  }
++}
++
++// ============================================================================
++// GEMV Design 2 (FAST PATH): amd_gemv_sub16_fast (M=1, K >= 8192)
++// Half-wave (16 lanes/row, 2 rows/Wave32), 2x K-unroll, per-row stagger.
++// ============================================================================
++
++template <typename T>
++inline void gemv_sub16_fast_m1_impl(
++    device const uint4* A_u4,
++    device const uint4* B_u4,
++    device const T* Cin,
++    device T* C,
++    constant AmdGemmParams& args,
++    uint tgid_x,
++    uint sl,
++    uint sid,
++    uint spt) {
++  const uint N = uint(args.N);
++  const uint sub_id = sl >> 4;
++  const uint lane16 = sl & 15u;
++  const uint nr = (tgid_x * spt + sid) * 2u + sub_id;
++  if (nr >= N) {
++    return;
++  }
++
++  const uint K_vec = uint(args.K >> 3);
++  const uint sb1_u4 = uint(args.sb1 >> 3);
++  const bool has_cin = (args.flags & 3u) != 0u;
++  const float alpha = args.alpha;
++  const float beta = args.beta;
++
++  device const uint4* w = B_u4 + ulong(nr) * ulong(sb1_u4);
++  const uint shift = (K_vec >= 512u) ? ((nr & 31u) * 16u) : 0u;
++
++  float4 acc = float4(0.0f);
++  uint kv = lane16;
++  for (; kv + 16u < K_vec; kv += 32u) {
++    uint k0 = kv + shift;
++    if (k0 >= K_vec) {
++      k0 -= K_vec;
++    }
++    uint k1 = kv + 16u + shift;
++    if (k1 >= K_vec) {
++      k1 -= K_vec;
++    }
++    uint4 w0 = w[k0];
++    uint4 w1 = w[k1];
++    uint4 x0 = A_u4[k0];
++    uint4 x1 = A_u4[k1];
++    float4 w0lo, w0hi, w1lo, w1hi, xlo, xhi;
++    ElemTraits<T>::unpack_u4(w0, w0lo, w0hi);
++    ElemTraits<T>::unpack_u4(w1, w1lo, w1hi);
++    ElemTraits<T>::unpack_u4(x0, xlo, xhi);
++    acc = fma(xlo, w0lo, acc);
++    acc = fma(xhi, w0hi, acc);
++    ElemTraits<T>::unpack_u4(x1, xlo, xhi);
++    acc = fma(xlo, w1lo, acc);
++    acc = fma(xhi, w1hi, acc);
++  }
++  for (; kv < K_vec; kv += 16u) {
++    uint k0 = kv + shift;
++    if (k0 >= K_vec) {
++      k0 -= K_vec;
++    }
++    float4 wlo, whi, xlo, xhi;
++    ElemTraits<T>::unpack_u4(w[k0], wlo, whi);
++    ElemTraits<T>::unpack_u4(A_u4[k0], xlo, xhi);
++    acc = fma(xlo, wlo, acc);
++    acc = fma(xhi, whi, acc);
++  }
++
++  float s = (acc.x + acc.y) + (acc.z + acc.w);
++  s += simd_shuffle_xor(s, 8);
++  s += simd_shuffle_xor(s, 4);
++  s += simd_shuffle_xor(s, 2);
++  s += simd_shuffle_xor(s, 1);
++  if (lane16 == 0u) {
++    float val = alpha * s;
++    if (has_cin) {
++      val += beta * ElemTraits<T>::load_f32(Cin, int64_t(nr) * args.sc1);
++    }
++    ElemTraits<T>::store_f32(C, int64_t(nr), val);
++  }
++}
++
++// ============================================================================
++// Skinny Wave-GEMV (M=5..8) & W-Share Wave-GEMV (M=9..24, odd-N up to 64)
++// ============================================================================
++
++template <typename T, bool WSHARE>
++inline void skinny_8x4_impl(
++    device const uint4* A_u4,
++    device const uint4* B_u4,
++    device const T* Cin,
++    device T* C,
++    constant AmdGemmParams& args,
++    uint2 tgid,
++    uint sl,
++    uint sid,
++    uint spt) {
++  const uint M = uint(args.M);
++  const uint N = uint(args.N);
++  const uint K_vec = uint(args.K >> 3);
++  const ulong sa0_u4 = ulong(args.sa0 >> 3);
++  const ulong sb1_u4 = ulong(args.sb1 >> 3);
++
++  const uint wid = tgid.x * spt + sid;
++  const uint n_base = WSHARE ? (tgid.x * 4u) : (wid * 4u);
++  if (n_base >= N) {
++    return;
++  }
++  const uint m_base = WSHARE ? ((tgid.y * spt + sid) * 8u) : (tgid.y * 8u);
++  if (m_base >= M) {
++    return;
++  }
++
++  device const uint4* wp0 = B_u4 + ulong(min(n_base + 0u, N - 1u)) * sb1_u4;
++  device const uint4* wp1 = B_u4 + ulong(min(n_base + 1u, N - 1u)) * sb1_u4;
++  device const uint4* wp2 = B_u4 + ulong(min(n_base + 2u, N - 1u)) * sb1_u4;
++  device const uint4* wp3 = B_u4 + ulong(min(n_base + 3u, N - 1u)) * sb1_u4;
++
++  ulong x_off[8];
++  #pragma unroll
++  for (int m = 0; m < 8; ++m) {
++    x_off[m] = ulong(min(m_base + uint(m), M - 1u)) * sa0_u4;
++  }
++
++  const uint stag_id = WSHARE ? tgid.x : wid;
++  const uint shift = (K_vec >= 512u) ? ((stag_id & 15u) * 32u) : 0u;
++
++  float acc[8][4];
++  #pragma unroll
++  for (int m = 0; m < 8; ++m) {
++    #pragma unroll
++    for (int r = 0; r < 4; ++r) {
++      acc[m][r] = 0.0f;
++    }
++  }
++
++  for (uint kv = sl; kv < K_vec; kv += 32u) {
++    uint k0 = kv + shift;
++    if (k0 >= K_vec) {
++      k0 -= K_vec;
++    }
++
++    uint4 wr0 = wp0[k0];
++    uint4 wr1 = wp1[k0];
++    uint4 wr2 = wp2[k0];
++    uint4 wr3 = wp3[k0];
++
++    float4 wlo[4], whi[4];
++    ElemTraits<T>::unpack_u4(wr0, wlo[0], whi[0]);
++    ElemTraits<T>::unpack_u4(wr1, wlo[1], whi[1]);
++    ElemTraits<T>::unpack_u4(wr2, wlo[2], whi[2]);
++    ElemTraits<T>::unpack_u4(wr3, wlo[3], whi[3]);
++
++    #pragma unroll
++    for (int m = 0; m < 8; m += 2) {
++      uint4 xr0 = A_u4[x_off[m] + ulong(k0)];
++      uint4 xr1 = A_u4[x_off[m + 1] + ulong(k0)];
++      float4 x0lo, x0hi, x1lo, x1hi;
++      ElemTraits<T>::unpack_u4(xr0, x0lo, x0hi);
++      ElemTraits<T>::unpack_u4(xr1, x1lo, x1hi);
++      #pragma unroll
++      for (int r = 0; r < 4; ++r) {
++        float s0 = acc[m][r];
++        float s1 = acc[m + 1][r];
++        s0 = fma(x0lo.x, wlo[r].x, s0);
++        s1 = fma(x1lo.x, wlo[r].x, s1);
++        s0 = fma(x0lo.y, wlo[r].y, s0);
++        s1 = fma(x1lo.y, wlo[r].y, s1);
++        s0 = fma(x0lo.z, wlo[r].z, s0);
++        s1 = fma(x1lo.z, wlo[r].z, s1);
++        s0 = fma(x0lo.w, wlo[r].w, s0);
++        s1 = fma(x1lo.w, wlo[r].w, s1);
++        s0 = fma(x0hi.x, whi[r].x, s0);
++        s1 = fma(x1hi.x, whi[r].x, s1);
++        s0 = fma(x0hi.y, whi[r].y, s0);
++        s1 = fma(x1hi.y, whi[r].y, s1);
++        s0 = fma(x0hi.z, whi[r].z, s0);
++        s1 = fma(x1hi.z, whi[r].z, s1);
++        acc[m][r] = fma(x0hi.w, whi[r].w, s0);
++        acc[m + 1][r] = fma(x1hi.w, whi[r].w, s1);
++      }
++    }
++  }
++
++  const bool has_row_bias = (args.flags & 1u) != 0u;
++  const bool has_beta = (args.flags & 2u) != 0u;
++  const float alpha = args.alpha;
++  const float beta = args.beta;
++
++  float bvals[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++  if (has_row_bias && sl == 0u) {
++    const int64_t sc1 = args.sc1;
++    #pragma unroll
++    for (int r = 0; r < 4; ++r) {
++      uint gn = n_base + uint(r);
++      if (gn < N) {
++        bvals[r] = beta * ElemTraits<T>::load_f32(Cin, int64_t(gn) * sc1);
++      }
++    }
++  }
++
++  #pragma unroll
++  for (int m = 0; m < 8; ++m) {
++    uint gm = m_base + uint(m);
++    if (gm < M) {
++      #pragma unroll
++      for (int r = 0; r < 4; ++r) {
++        float s = simd_sum(acc[m][r]);
++        uint gn = n_base + uint(r);
++        if (sl == 0u && gn < N) {
++          float val = alpha * s;
++          if (has_row_bias) {
++            val += bvals[r];
++          } else if (has_beta) {
++            val += beta *
++                ElemTraits<T>::load_f32(
++                    Cin, int64_t(gm) * args.sc0 + int64_t(gn) * args.sc1);
++          }
++          ElemTraits<T>::store_f32(C, int64_t(gm) * int64_t(N) + int64_t(gn), val);
++        }
++      }
++    }
++  }
++}
++
++// ============================================================================
++// Global -> LDS Tile Loaders (shared by gemm_af and gemm_sk)
++// ============================================================================
++
++template <typename T, int BM, int BK, int NTH, int A_IT, bool CLAMP_M>
++inline void load_a_regs(
++    device const T* A,
++    uint m_base,
++    uint M,
++    uint sa0,
++    uint kb,
++    uint tid,
++    thread uint4 (&ar)[A_IT]) {
++  constexpr int BK8 = BK / 8;
++  constexpr int A_U4 = BM * BK8;
++  #pragma unroll
++  for (int l = 0; l < A_IT; ++l) {
++    uint idx = tid + uint(l) * uint(NTH);
++    if (A_U4 % NTH == 0 || idx < uint(A_U4)) {
++      uint lm = idx / uint(BK8);
++      uint lk8 = (idx % uint(BK8)) * 8u;
++      uint gm = CLAMP_M ? min(m_base + lm, M - 1u) : (m_base + lm);
++      ar[l] = *(device const uint4*)(A + ulong(gm) * ulong(sa0) + ulong(kb + lk8));
++    }
++  }
++}
++
++template <int BM, int BK, int NTH, int A_IT>
++inline void store_a_regs_lds(
++    thread const uint4 (&ar)[A_IT],
++    threadgroup ushort* As,
++    uint tid) {
++  constexpr int BK8 = BK / 8;
++  constexpr int A_U4 = BM * BK8;
++  constexpr uint SA = uint(BM + 8);
++  #pragma unroll
++  for (int l = 0; l < A_IT; ++l) {
++    uint idx = tid + uint(l) * uint(NTH);
++    if (A_U4 % NTH == 0 || idx < uint(A_U4)) {
++      uint lm = idx / uint(BK8);
++      uint lk8 = (idx % uint(BK8)) * 8u;
++      store_t_u4_lds(ar[l], As + lk8 * SA, SA, lm);
++    }
++  }
++}
++
++template <typename T, int BN, int BK, int NTH, int B_IT, bool B_TRANS>
++struct BTileIO;
++
++template <typename T, int BN, int BK, int NTH, int B_IT>
++struct BTileIO<T, BN, BK, NTH, B_IT, true> {
++  static inline void load_regs(
++      device const T* B,
++      uint n_base,
++      uint sb_row,
++      uint kb,
++      uint tid,
++      thread uint4 (&br)[B_IT]) {
++    constexpr int BK8 = BK / 8;
++    constexpr int B_U4 = BN * BK8;
++    #pragma unroll
++    for (int l = 0; l < B_IT; ++l) {
++      uint idx = tid + uint(l) * uint(NTH);
++      if (B_U4 % NTH == 0 || idx < uint(B_U4)) {
++        uint ln = idx / uint(BK8);
++        uint lk8 = (idx % uint(BK8)) * 8u;
++        br[l] = *(device const uint4*)(B + ulong(n_base + ln) * ulong(sb_row) + ulong(kb + lk8));
++      }
++    }
++  }
++  static inline void store_lds(
++      thread const uint4 (&br)[B_IT],
++      threadgroup ushort* Bs,
++      uint tid) {
++    constexpr int BK8 = BK / 8;
++    constexpr int B_U4 = BN * BK8;
++    constexpr uint SB = uint(BN + 8);
++    #pragma unroll
++    for (int l = 0; l < B_IT; ++l) {
++      uint idx = tid + uint(l) * uint(NTH);
++      if (B_U4 % NTH == 0 || idx < uint(B_U4)) {
++        uint ln = idx / uint(BK8);
++        uint lk8 = (idx % uint(BK8)) * 8u;
++        store_t_u4_lds(br[l], Bs + lk8 * SB, SB, ln);
++      }
++    }
++  }
++  static inline void direct_to_lds(
++      device const T* B,
++      uint n_base,
++      uint sb_row,
++      uint kb,
++      uint tid,
++      threadgroup ushort* Bs) {
++    constexpr int BK8 = BK / 8;
++    constexpr int B_U4 = BN * BK8;
++    constexpr uint SB = uint(BN + 8);
++    #pragma unroll
++    for (int l = 0; l < B_IT; ++l) {
++      uint idx = tid + uint(l) * uint(NTH);
++      if (B_U4 % NTH == 0 || idx < uint(B_U4)) {
++        uint ln = idx / uint(BK8);
++        uint lk8 = (idx % uint(BK8)) * 8u;
++        uint4 raw = *(device const uint4*)(B + ulong(n_base + ln) * ulong(sb_row) + ulong(kb + lk8));
++        store_t_u4_lds(raw, Bs + lk8 * SB, SB, ln);
++      }
++    }
++  }
++};
++
++template <typename T, int BN, int BK, int NTH, int B_IT>
++struct BTileIO<T, BN, BK, NTH, B_IT, false> {
++  static inline void load_regs(
++      device const T* B,
++      uint n_base,
++      uint sb_row,
++      uint kb,
++      uint tid,
++      thread uint4 (&br)[B_IT]) {
++    constexpr int BN8 = BN / 8;
++    constexpr int B_U4 = BN * (BK / 8);
++    #pragma unroll
++    for (int l = 0; l < B_IT; ++l) {
++      uint idx = tid + uint(l) * uint(NTH);
++      if (B_U4 % NTH == 0 || idx < uint(B_U4)) {
++        uint lk = idx / uint(BN8);
++        uint ln8 = (idx % uint(BN8)) * 8u;
++        br[l] = *(device const uint4*)(B + ulong(kb + lk) * ulong(sb_row) + ulong(n_base + ln8));
++      }
++    }
++  }
++  static inline void store_lds(
++      thread const uint4 (&br)[B_IT],
++      threadgroup ushort* Bs,
++      uint tid) {
++    constexpr int BN8 = BN / 8;
++    constexpr int B_U4 = BN * (BK / 8);
++    constexpr uint SB = uint(BN + 8);
++    #pragma unroll
++    for (int l = 0; l < B_IT; ++l) {
++      uint idx = tid + uint(l) * uint(NTH);
++      if (B_U4 % NTH == 0 || idx < uint(B_U4)) {
++        uint lk = idx / uint(BN8);
++        uint ln8 = (idx % uint(BN8)) * 8u;
++        *(threadgroup uint4*)(Bs + lk * SB + ln8) = br[l];
++      }
++    }
++  }
++  static inline void direct_to_lds(
++      device const T* B,
++      uint n_base,
++      uint sb_row,
++      uint kb,
++      uint tid,
++      threadgroup ushort* Bs) {
++    constexpr int BN8 = BN / 8;
++    constexpr int B_U4 = BN * (BK / 8);
++    constexpr uint SB = uint(BN + 8);
++    #pragma unroll
++    for (int l = 0; l < B_IT; ++l) {
++      uint idx = tid + uint(l) * uint(NTH);
++      if (B_U4 % NTH == 0 || idx < uint(B_U4)) {
++        uint lk = idx / uint(BN8);
++        uint ln8 = (idx % uint(BN8)) * 8u;
++        *(threadgroup uint4*)(Bs + lk * SB + ln8) =
++            *(device const uint4*)(B + ulong(kb + lk) * ulong(sb_row) + ulong(n_base + ln8));
++      }
++    }
++  }
++};
++
++// ============================================================================
++// Fast-Interior GEMM Epilogue Helpers (vectorized store4, row-bias + 2D Cin)
++// ============================================================================
++
++template <typename T, int TM, int TN>
++struct FastEpilogue;
++
++template <typename T, int TM>
++struct FastEpilogue<T, TM, 4> {
++  static inline void store(
++      device const T* Cin,
++      device T* C,
++      constant AmdGemmParams& args,
++      thread const float (&acc)[TM][4],
++      uint m_base,
++      uint n_base,
++      uint m0,
++      uint,
++      uint n0,
++      uint) {
++    const uint N = uint(args.N);
++    const bool has_row_bias = (args.flags & 1u) != 0u;
++    const bool has_beta = (args.flags & 2u) != 0u;
++    const float alpha = args.alpha;
++    const float beta = args.beta;
++
++    if (has_beta) {
++      const int64_t sc0 = args.sc0;
++      const int64_t sc1 = args.sc1;
++      #pragma unroll
++      for (int i = 0; i < TM; ++i) {
++        uint gm = m_base + m0 + uint(i);
++        ulong row_off = ulong(gm) * ulong(N);
++        int64_t bc = int64_t(gm) * sc0 + int64_t(n_base + n0) * sc1;
++        ElemTraits<T>::store4_f32(
++            C,
++            row_off + ulong(n_base + n0),
++            fma(alpha, acc[i][0], beta * ElemTraits<T>::load_f32(Cin, bc + 0L * sc1)),
++            fma(alpha, acc[i][1], beta * ElemTraits<T>::load_f32(Cin, bc + 1L * sc1)),
++            fma(alpha, acc[i][2], beta * ElemTraits<T>::load_f32(Cin, bc + 2L * sc1)),
++            fma(alpha, acc[i][3], beta * ElemTraits<T>::load_f32(Cin, bc + 3L * sc1)));
++      }
++      return;
++    }
++
++    float bvals[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++    if (has_row_bias) {
++      const int64_t sc1 = args.sc1;
++      #pragma unroll
++      for (int j = 0; j < 4; ++j) {
++        bvals[j] = beta * ElemTraits<T>::load_f32(Cin, int64_t(n_base + n0 + uint(j)) * sc1);
++      }
++    }
++    #pragma unroll
++    for (int i = 0; i < TM; ++i) {
++      ulong row_off = ulong(m_base + m0 + uint(i)) * ulong(N);
++      ElemTraits<T>::store4_f32(
++          C,
++          row_off + ulong(n_base + n0),
++          fma(alpha, acc[i][0], bvals[0]),
++          fma(alpha, acc[i][1], bvals[1]),
++          fma(alpha, acc[i][2], bvals[2]),
++          fma(alpha, acc[i][3], bvals[3]));
++    }
++  }
++};
++
++template <typename T>
++struct FastEpilogue<T, 8, 8> {
++  static inline void store(
++      device const T* Cin,
++      device T* C,
++      constant AmdGemmParams& args,
++      thread const float (&acc)[8][8],
++      uint m_base,
++      uint n_base,
++      uint m0,
++      uint m1,
++      uint n0,
++      uint n1) {
++    const uint N = uint(args.N);
++    const bool has_row_bias = (args.flags & 1u) != 0u;
++    const bool has_beta = (args.flags & 2u) != 0u;
++    const float alpha = args.alpha;
++    const float beta = args.beta;
++
++    if (has_beta) {
++      const int64_t sc0 = args.sc0;
++      const int64_t sc1 = args.sc1;
++      #pragma unroll
++      for (int i = 0; i < 4; ++i) {
++        uint gm0 = m_base + m0 + uint(i);
++        ulong ro0 = ulong(gm0) * ulong(N);
++        int64_t bc00 = int64_t(gm0) * sc0 + int64_t(n_base + n0) * sc1;
++        int64_t bc01 = int64_t(gm0) * sc0 + int64_t(n_base + n1) * sc1;
++        ElemTraits<T>::store4_f32(
++            C,
++            ro0 + ulong(n_base + n0),
++            fma(alpha, acc[i][0], beta * ElemTraits<T>::load_f32(Cin, bc00 + 0L * sc1)),
++            fma(alpha, acc[i][1], beta * ElemTraits<T>::load_f32(Cin, bc00 + 1L * sc1)),
++            fma(alpha, acc[i][2], beta * ElemTraits<T>::load_f32(Cin, bc00 + 2L * sc1)),
++            fma(alpha, acc[i][3], beta * ElemTraits<T>::load_f32(Cin, bc00 + 3L * sc1)));
++        ElemTraits<T>::store4_f32(
++            C,
++            ro0 + ulong(n_base + n1),
++            fma(alpha, acc[i][4], beta * ElemTraits<T>::load_f32(Cin, bc01 + 0L * sc1)),
++            fma(alpha, acc[i][5], beta * ElemTraits<T>::load_f32(Cin, bc01 + 1L * sc1)),
++            fma(alpha, acc[i][6], beta * ElemTraits<T>::load_f32(Cin, bc01 + 2L * sc1)),
++            fma(alpha, acc[i][7], beta * ElemTraits<T>::load_f32(Cin, bc01 + 3L * sc1)));
++
++        uint gm1 = m_base + m1 + uint(i);
++        ulong ro1 = ulong(gm1) * ulong(N);
++        int64_t bc10 = int64_t(gm1) * sc0 + int64_t(n_base + n0) * sc1;
++        int64_t bc11 = int64_t(gm1) * sc0 + int64_t(n_base + n1) * sc1;
++        ElemTraits<T>::store4_f32(
++            C,
++            ro1 + ulong(n_base + n0),
++            fma(alpha, acc[i + 4][0], beta * ElemTraits<T>::load_f32(Cin, bc10 + 0L * sc1)),
++            fma(alpha, acc[i + 4][1], beta * ElemTraits<T>::load_f32(Cin, bc10 + 1L * sc1)),
++            fma(alpha, acc[i + 4][2], beta * ElemTraits<T>::load_f32(Cin, bc10 + 2L * sc1)),
++            fma(alpha, acc[i + 4][3], beta * ElemTraits<T>::load_f32(Cin, bc10 + 3L * sc1)));
++        ElemTraits<T>::store4_f32(
++            C,
++            ro1 + ulong(n_base + n1),
++            fma(alpha, acc[i + 4][4], beta * ElemTraits<T>::load_f32(Cin, bc11 + 0L * sc1)),
++            fma(alpha, acc[i + 4][5], beta * ElemTraits<T>::load_f32(Cin, bc11 + 1L * sc1)),
++            fma(alpha, acc[i + 4][6], beta * ElemTraits<T>::load_f32(Cin, bc11 + 2L * sc1)),
++            fma(alpha, acc[i + 4][7], beta * ElemTraits<T>::load_f32(Cin, bc11 + 3L * sc1)));
++      }
++      return;
++    }
++
++    float bvals[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
++    if (has_row_bias) {
++      const int64_t sc1 = args.sc1;
++      #pragma unroll
++      for (int j = 0; j < 4; ++j) {
++        bvals[j] = beta * ElemTraits<T>::load_f32(Cin, int64_t(n_base + n0 + uint(j)) * sc1);
++        bvals[j + 4] = beta * ElemTraits<T>::load_f32(Cin, int64_t(n_base + n1 + uint(j)) * sc1);
++      }
++    }
++
++    #pragma unroll
++    for (int i = 0; i < 4; ++i) {
++      ulong r0 = ulong(m_base + m0 + uint(i)) * ulong(N);
++      ulong r1 = ulong(m_base + m1 + uint(i)) * ulong(N);
++      ElemTraits<T>::store4_f32(
++          C,
++          r0 + ulong(n_base + n0),
++          fma(alpha, acc[i][0], bvals[0]),
++          fma(alpha, acc[i][1], bvals[1]),
++          fma(alpha, acc[i][2], bvals[2]),
++          fma(alpha, acc[i][3], bvals[3]));
++      ElemTraits<T>::store4_f32(
++          C,
++          r0 + ulong(n_base + n1),
++          fma(alpha, acc[i][4], bvals[4]),
++          fma(alpha, acc[i][5], bvals[5]),
++          fma(alpha, acc[i][6], bvals[6]),
++          fma(alpha, acc[i][7], bvals[7]));
++      ElemTraits<T>::store4_f32(
++          C,
++          r1 + ulong(n_base + n0),
++          fma(alpha, acc[i + 4][0], bvals[0]),
++          fma(alpha, acc[i + 4][1], bvals[1]),
++          fma(alpha, acc[i + 4][2], bvals[2]),
++          fma(alpha, acc[i + 4][3], bvals[3]));
++      ElemTraits<T>::store4_f32(
++          C,
++          r1 + ulong(n_base + n1),
++          fma(alpha, acc[i + 4][4], bvals[4]),
++          fma(alpha, acc[i + 4][5], bvals[5]),
++          fma(alpha, acc[i + 4][6], bvals[6]),
++          fma(alpha, acc[i + 4][7], bvals[7]));
++    }
++  }
++};
++
++// ============================================================================
++// Fast-Interior GEMM Main Loops (direct-load vs register-prefetch)
++// ============================================================================
++
++template <typename T, int BM, int BN, int BK, int TM, int TN, bool B_TRANS, bool USE_PF>
++struct FastKLoop;
++
++template <typename T, int BM, int BN, int BK, int TM, int TN, bool B_TRANS>
++struct FastKLoop<T, BM, BN, BK, TM, TN, B_TRANS, false> {
++  static inline void run(
++      device const T* A,
++      device const T* B,
++      uint K,
++      uint sa0,
++      uint sb_row,
++      uint m_base,
++      uint n_base,
++      uint tid,
++      uint m0,
++      uint m1,
++      uint n0,
++      uint n1,
++      threadgroup ushort* As,
++      threadgroup ushort* Bs,
++      thread float (&acc)[TM][TN]) {
++    constexpr int TX = BN / TN;
++    constexpr int TY = BM / TM;
++    constexpr int NTH = TX * TY;
++    constexpr int BK8 = BK / 8;
++    constexpr int A_U4 = BM * BK8;
++    constexpr int A_IT = (A_U4 + NTH - 1) / NTH;
++    constexpr int B_U4 = BN * BK8;
++    constexpr int B_IT = (B_U4 + NTH - 1) / NTH;
++    constexpr uint SA = uint(BM + 8);
++
++    for (uint k_base = 0u; k_base < K; k_base += uint(BK)) {
++      #pragma unroll
++      for (int l = 0; l < A_IT; ++l) {
++        uint idx = tid + uint(l) * uint(NTH);
++        if (A_U4 % NTH == 0 || idx < uint(A_U4)) {
++          uint lm = idx / uint(BK8);
++          uint lk8 = (idx % uint(BK8)) * 8u;
++          uint4 raw = *(device const uint4*)(A + ulong(m_base + lm) * ulong(sa0) + ulong(k_base + lk8));
++          store_t_u4_lds(raw, As + lk8 * SA, SA, lm);
++        }
++      }
++      BTileIO<T, BN, BK, NTH, B_IT, B_TRANS>::direct_to_lds(B, n_base, sb_row, k_base, tid, Bs);
++      threadgroup_barrier(mem_flags::mem_threadgroup);
++      ComputeTile<T, BM, BN, BK, TM, TN, false>::run(acc, As, Bs, m0, m1, n0, n1);
++      threadgroup_barrier(mem_flags::mem_threadgroup);
++    }
++  }
++};
++
++template <typename T, int BM, int BN, int BK, int TM, int TN, bool B_TRANS>
++struct FastKLoop<T, BM, BN, BK, TM, TN, B_TRANS, true> {
++  static inline void run(
++      device const T* A,
++      device const T* B,
++      uint K,
++      uint sa0,
++      uint sb_row,
++      uint m_base,
++      uint n_base,
++      uint tid,
++      uint m0,
++      uint m1,
++      uint n0,
++      uint n1,
++      threadgroup ushort* As,
++      threadgroup ushort* Bs,
++      thread float (&acc)[TM][TN]) {
++    constexpr int TX = BN / TN;
++    constexpr int TY = BM / TM;
++    constexpr int NTH = TX * TY;
++    constexpr int BK8 = BK / 8;
++    constexpr int A_IT = (BM * BK8 + NTH - 1) / NTH;
++    constexpr int B_IT = (BN * BK8 + NTH - 1) / NTH;
++
++    uint4 ar[A_IT];
++    uint4 br[B_IT];
++    load_a_regs<T, BM, BK, NTH, A_IT, false>(A, m_base, 0u, sa0, 0u, tid, ar);
++    BTileIO<T, BN, BK, NTH, B_IT, B_TRANS>::load_regs(B, n_base, sb_row, 0u, tid, br);
++    store_a_regs_lds<BM, BK, NTH, A_IT>(ar, As, tid);
++    BTileIO<T, BN, BK, NTH, B_IT, B_TRANS>::store_lds(br, Bs, tid);
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    for (uint k_base = uint(BK); k_base < K; k_base += uint(BK)) {
++      load_a_regs<T, BM, BK, NTH, A_IT, false>(A, m_base, 0u, sa0, k_base, tid, ar);
++      BTileIO<T, BN, BK, NTH, B_IT, B_TRANS>::load_regs(B, n_base, sb_row, k_base, tid, br);
++      ComputeTile<T, BM, BN, BK, TM, TN, true>::run(acc, As, Bs, m0, m1, n0, n1);
++      threadgroup_barrier(mem_flags::mem_threadgroup);
++      store_a_regs_lds<BM, BK, NTH, A_IT>(ar, As, tid);
++      BTileIO<T, BN, BK, NTH, B_IT, B_TRANS>::store_lds(br, Bs, tid);
++      threadgroup_barrier(mem_flags::mem_threadgroup);
++    }
++    ComputeTile<T, BM, BN, BK, TM, TN, true>::run(acc, As, Bs, m0, m1, n0, n1);
++  }
++};
++
++template <typename T, int BM, int BN, int BK, int TM, int TN, bool B_TRANS, bool USE_PF, uint GSWIZ>
++inline void gemm_a_fast_impl(
++    device const T* A,
++    device const T* B,
++    device const T* Cin,
++    device T* C,
++    constant AmdGemmParams& args,
++    threadgroup ushort* As,
++    threadgroup ushort* Bs,
++    uint2 tgid_raw,
++    uint2 ntg,
++    uint tid) {
++  constexpr int TX = BN / TN;
++  const uint2 tgid = (GSWIZ > 1u) ? swizzle_tg(tgid_raw, ntg, GSWIZ) : tgid_raw;
++  const uint K = uint(args.K);
++  const uint sa0 = uint(args.sa0);
++  const uint sb_row = B_TRANS ? uint(args.sb1) : uint(args.sb0);
++
++  const uint m_base = tgid.y * uint(BM);
++  const uint n_base = tgid.x * uint(BN);
++  const uint tx = tid % uint(TX);
++  const uint ty = tid / uint(TX);
++
++  constexpr uint M_STEP = (TM >= 4) ? 4u : uint(TM);
++  const uint m0 = ty * M_STEP;
++  const uint m1 = m0 + uint(BM / 2);
++  const uint n0 = tx * 4u;
++  const uint n1 = n0 + uint(BN / 2);
++
++  float acc[TM][TN];
++  #pragma unroll
++  for (int i = 0; i < TM; ++i) {
++    #pragma unroll
++    for (int j = 0; j < TN; ++j) {
++      acc[i][j] = 0.0f;
++    }
++  }
++
++  FastKLoop<T, BM, BN, BK, TM, TN, B_TRANS, USE_PF>::run(
++      A, B, K, sa0, sb_row, m_base, n_base, tid, m0, m1, n0, n1, As, Bs, acc);
++
++  FastEpilogue<T, TM, TN>::store(Cin, C, args, acc, m_base, n_base, m0, m1, n0, n1);
++}
++
++// ============================================================================
++// Split-K Staggered Tiled GEMM (Pass 1) + Vectorized FP32 Reduction (Pass 2)
++// ============================================================================
++
++template <typename T, int BM, int BN, int BK, int TM, int TN, bool B_TRANS, bool USE_PF>
++struct SplitKKLoop;
++
++template <typename T, int BM, int BN, int BK, int TM, int TN, bool B_TRANS>
++struct SplitKKLoop<T, BM, BN, BK, TM, TN, B_TRANS, false> {
++  static inline void run(
++      device const T* A,
++      device const T* B,
++      uint M,
++      uint sa0,
++      uint sb_row,
++      uint m_base,
++      uint n_base,
++      uint kt_start,
++      uint kt_count,
++      uint tg_shift,
++      uint tid,
++      uint m0,
++      uint m1,
++      uint n0,
++      uint n1,
++      threadgroup ushort* As,
++      threadgroup ushort* Bs,
++      thread float (&acc)[TM][TN]) {
++    constexpr int TX = BN / TN;
++    constexpr int TY = BM / TM;
++    constexpr int NTH = TX * TY;
++    constexpr int BK8 = BK / 8;
++    constexpr int A_U4 = BM * BK8;
++    constexpr int A_IT = (A_U4 + NTH - 1) / NTH;
++    constexpr int B_U4 = BN * BK8;
++    constexpr int B_IT = (B_U4 + NTH - 1) / NTH;
++    constexpr uint SA = uint(BM + 8);
++
++    for (uint it = 0u; it < kt_count; ++it) {
++      uint kt = it + tg_shift;
++      if (kt >= kt_count) {
++        kt -= kt_count;
++      }
++      uint kb = (kt_start + kt) * uint(BK);
++      #pragma unroll
++      for (int l = 0; l < A_IT; ++l) {
++        uint idx = tid + uint(l) * uint(NTH);
++        if (A_U4 % NTH == 0 || idx < uint(A_U4)) {
++          uint lm = idx / uint(BK8);
++          uint lk8 = (idx % uint(BK8)) * 8u;
++          uint gm = min(m_base + lm, M - 1u);
++          uint4 raw = *(device const uint4*)(A + ulong(gm) * ulong(sa0) + ulong(kb + lk8));
++          store_t_u4_lds(raw, As + lk8 * SA, SA, lm);
++        }
++      }
++      BTileIO<T, BN, BK, NTH, B_IT, B_TRANS>::direct_to_lds(B, n_base, sb_row, kb, tid, Bs);
++      threadgroup_barrier(mem_flags::mem_threadgroup);
++      ComputeTile<T, BM, BN, BK, TM, TN, false>::run(acc, As, Bs, m0, m1, n0, n1);
++      threadgroup_barrier(mem_flags::mem_threadgroup);
++    }
++  }
++};
++
++template <typename T, int BM, int BN, int BK, int TM, int TN, bool B_TRANS>
++struct SplitKKLoop<T, BM, BN, BK, TM, TN, B_TRANS, true> {
++  static inline void run(
++      device const T* A,
++      device const T* B,
++      uint M,
++      uint sa0,
++      uint sb_row,
++      uint m_base,
++      uint n_base,
++      uint kt_start,
++      uint kt_count,
++      uint tg_shift,
++      uint tid,
++      uint m0,
++      uint m1,
++      uint n0,
++      uint n1,
++      threadgroup ushort* As,
++      threadgroup ushort* Bs,
++      thread float (&acc)[TM][TN]) {
++    constexpr int TX = BN / TN;
++    constexpr int TY = BM / TM;
++    constexpr int NTH = TX * TY;
++    constexpr int BK8 = BK / 8;
++    constexpr int A_IT = (BM * BK8 + NTH - 1) / NTH;
++    constexpr int B_IT = (BN * BK8 + NTH - 1) / NTH;
++
++    uint4 ar[A_IT];
++    uint4 br[B_IT];
++    uint kb0 = (kt_start + tg_shift) * uint(BK);
++    load_a_regs<T, BM, BK, NTH, A_IT, true>(A, m_base, M, sa0, kb0, tid, ar);
++    BTileIO<T, BN, BK, NTH, B_IT, B_TRANS>::load_regs(B, n_base, sb_row, kb0, tid, br);
++    store_a_regs_lds<BM, BK, NTH, A_IT>(ar, As, tid);
++    BTileIO<T, BN, BK, NTH, B_IT, B_TRANS>::store_lds(br, Bs, tid);
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    for (uint it = 1u; it < kt_count; ++it) {
++      uint kt = it + tg_shift;
++      if (kt >= kt_count) {
++        kt -= kt_count;
++      }
++      uint kb = (kt_start + kt) * uint(BK);
++      load_a_regs<T, BM, BK, NTH, A_IT, true>(A, m_base, M, sa0, kb, tid, ar);
++      BTileIO<T, BN, BK, NTH, B_IT, B_TRANS>::load_regs(B, n_base, sb_row, kb, tid, br);
++      ComputeTile<T, BM, BN, BK, TM, TN, true>::run(acc, As, Bs, m0, m1, n0, n1);
++      threadgroup_barrier(mem_flags::mem_threadgroup);
++      store_a_regs_lds<BM, BK, NTH, A_IT>(ar, As, tid);
++      BTileIO<T, BN, BK, NTH, B_IT, B_TRANS>::store_lds(br, Bs, tid);
++      threadgroup_barrier(mem_flags::mem_threadgroup);
++    }
++    ComputeTile<T, BM, BN, BK, TM, TN, true>::run(acc, As, Bs, m0, m1, n0, n1);
++  }
++};
++
++template <int TM>
++struct SplitKWrite;
++
++template <>
++struct SplitKWrite<4> {
++  static inline void run(
++      device float* Scratch,
++      ulong slice_off,
++      uint M,
++      uint N,
++      uint m_base,
++      uint n_base,
++      uint m0,
++      uint,
++      uint n0,
++      uint n1,
++      thread const float (&acc)[4][8]) {
++    #pragma unroll
++    for (int i = 0; i < 4; ++i) {
++      uint gm = m_base + m0 + uint(i);
++      if (gm < M) {
++        ulong row_off = slice_off + ulong(gm) * ulong(N);
++        *(device float4*)(Scratch + row_off + ulong(n_base + n0)) =
++            float4(acc[i][0], acc[i][1], acc[i][2], acc[i][3]);
++        *(device float4*)(Scratch + row_off + ulong(n_base + n1)) =
++            float4(acc[i][4], acc[i][5], acc[i][6], acc[i][7]);
++      }
++    }
++  }
++};
++
++template <>
++struct SplitKWrite<8> {
++  static inline void run(
++      device float* Scratch,
++      ulong slice_off,
++      uint M,
++      uint N,
++      uint m_base,
++      uint n_base,
++      uint m0,
++      uint m1,
++      uint n0,
++      uint n1,
++      thread const float (&acc)[8][8]) {
++    #pragma unroll
++    for (int i = 0; i < 4; ++i) {
++      uint gm0 = m_base + m0 + uint(i);
++      if (gm0 < M) {
++        ulong row_off = slice_off + ulong(gm0) * ulong(N);
++        *(device float4*)(Scratch + row_off + ulong(n_base + n0)) =
++            float4(acc[i][0], acc[i][1], acc[i][2], acc[i][3]);
++        *(device float4*)(Scratch + row_off + ulong(n_base + n1)) =
++            float4(acc[i][4], acc[i][5], acc[i][6], acc[i][7]);
++      }
++      uint gm1 = m_base + m1 + uint(i);
++      if (gm1 < M) {
++        ulong row_off = slice_off + ulong(gm1) * ulong(N);
++        *(device float4*)(Scratch + row_off + ulong(n_base + n0)) =
++            float4(acc[i + 4][0], acc[i + 4][1], acc[i + 4][2], acc[i + 4][3]);
++        *(device float4*)(Scratch + row_off + ulong(n_base + n1)) =
++            float4(acc[i + 4][4], acc[i + 4][5], acc[i + 4][6], acc[i + 4][7]);
++      }
++    }
++  }
++};
++
++template <typename T, int BM, int BN, int BK, int TM, int TN, bool B_TRANS, bool USE_PF>
++inline void gemm_sk_impl(
++    device const T* A,
++    device const T* B,
++    device float* Scratch,
++    constant AmdGemmParams& args,
++    threadgroup ushort* As,
++    threadgroup ushort* Bs,
++    uint3 tgid,
++    uint tid) {
++  constexpr int TX = BN / TN;
++  const uint M = uint(args.M);
++  const uint N = uint(args.N);
++  const uint K = uint(args.K);
++  const uint sa0 = uint(args.sa0);
++  const uint sb_row = B_TRANS ? uint(args.sb1) : uint(args.sb0);
++
++  const uint m_base = tgid.y * uint(BM);
++  const uint n_base = tgid.x * uint(BN);
++  if (m_base >= M || n_base >= N) {
++    return;
++  }
++
++  const uint total_ktiles = K / uint(BK);
++  const uint sk = args.sk_splits;
++  const uint t_per_s = (total_ktiles + sk - 1u) / sk;
++  const uint kt_start = min(tgid.z * t_per_s, total_ktiles);
++  const uint kt_end = min((tgid.z + 1u) * t_per_s, total_ktiles);
++  const uint kt_count = kt_end - kt_start;
++  // Per-TG K-tile stagger breaks power-of-2 K=4096 GDDR6/L2 channel conflicts.
++  const uint tg_shift = (kt_count > 1u)
++      ? ((tgid.x * 7u + tgid.y * 13u + tgid.z * 5u) % kt_count)
++      : 0u;
++
++  const uint tx = tid % uint(TX);
++  const uint ty = tid / uint(TX);
++  const uint m0 = ty * 4u;
++  const uint m1 = m0 + uint(BM / 2);
++  const uint n0 = tx * 4u;
++  const uint n1 = n0 + uint(BN / 2);
++
++  float acc[TM][TN];
++  #pragma unroll
++  for (int i = 0; i < TM; ++i) {
++    #pragma unroll
++    for (int j = 0; j < TN; ++j) {
++      acc[i][j] = 0.0f;
++    }
++  }
++
++  if (kt_count > 0u) {
++    SplitKKLoop<T, BM, BN, BK, TM, TN, B_TRANS, USE_PF>::run(
++        A, B, M, sa0, sb_row, m_base, n_base, kt_start, kt_count, tg_shift,
++        tid, m0, m1, n0, n1, As, Bs, acc);
++  }
++
++  const ulong slice_off = ulong(tgid.z) * ulong(M) * ulong(N);
++  SplitKWrite<TM>::run(Scratch, slice_off, M, N, m_base, n_base, m0, m1, n0, n1, acc);
++}
++
++template <typename T>
++inline void splitk_reduce_impl(
++    device const float4* Scratch,
++    device const T* Cin,
++    device T* C_out,
++    constant AmdGemmParams& args,
++    uint gid) {
++  const ulong total4 = (ulong(args.M) * ulong(args.N)) >> 2;
++  if (ulong(gid) >= total4) {
++    return;
++  }
++
++  const uint sk = args.sk_splits;
++  float4 sum = float4(0.0f);
++  for (uint s = 0u; s < sk; ++s) {
++    sum += Scratch[ulong(s) * total4 + ulong(gid)];
++  }
++
++  const bool has_cin = (args.flags & 3u) != 0u;
++  float4 val = args.alpha * sum;
++
++  if (has_cin) {
++    const ulong n4_per_row = ulong(args.N) >> 2;
++    const int64_t gm = int64_t(ulong(gid) / n4_per_row);
++    const int64_t gn0 = int64_t((ulong(gid) % n4_per_row) << 2);
++    const float beta = args.beta;
++    const int64_t base_c = gm * args.sc0 + gn0 * args.sc1;
++    const int64_t sc1 = args.sc1;
++    val.x += beta * ElemTraits<T>::load_f32(Cin, base_c + 0L * sc1);
++    val.y += beta * ElemTraits<T>::load_f32(Cin, base_c + 1L * sc1);
++    val.z += beta * ElemTraits<T>::load_f32(Cin, base_c + 2L * sc1);
++    val.w += beta * ElemTraits<T>::load_f32(Cin, base_c + 3L * sc1);
++  }
++  ElemTraits<T>::store4_f32(C_out, ulong(gid) * 4ul, val.x, val.y, val.z, val.w);
++}
++
++// ============================================================================
++// General Edge GEMM (any M, N, K; NN/NT/TN/TT; beta != 0; zero OOB)
++// Used only for shapes where patch-09 fp32 path does not run (native MPSGraph
++// fp16/bf16 inaccuracy/stall shapes).
++// ============================================================================
++
++template <typename T, int TM, int TN>
++struct GenEpilogue;
++
++template <typename T>
++struct GenEpilogue<T, 4, 4> {
++  static inline void store(
++      device const T* Cin,
++      device T* C,
++      constant AmdGemmParams& args,
++      thread const float (&acc)[4][4],
++      int64_t m_base,
++      int64_t n_base,
++      uint m0,
++      uint,
++      uint n0,
++      uint) {
++    const int64_t M = args.M;
++    const int64_t N = args.N;
++    const bool has_row_bias = (args.flags & 1u) != 0u;
++    const bool has_beta = (args.flags & 2u) != 0u;
++    const float alpha = args.alpha;
++    const float beta = args.beta;
++
++    float bvals[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++    if (has_row_bias) {
++      #pragma unroll
++      for (int j = 0; j < 4; ++j) {
++        int64_t gn = n_base + int64_t(n0 + uint(j));
++        if (gn < N) {
++          bvals[j] = beta * ElemTraits<T>::load_f32(Cin, gn * args.sc1);
++        }
++      }
++    }
++    #pragma unroll
++    for (int i = 0; i < 4; ++i) {
++      int64_t gm = m_base + int64_t(m0 + uint(i));
++      if (gm < M) {
++        #pragma unroll
++        for (int j = 0; j < 4; ++j) {
++          int64_t gn = n_base + int64_t(n0 + uint(j));
++          if (gn < N) {
++            float val = alpha * acc[i][j];
++            if (has_row_bias) {
++              val += bvals[j];
++            } else if (has_beta) {
++              val += beta * ElemTraits<T>::load_f32(Cin, gm * args.sc0 + gn * args.sc1);
++            }
++            ElemTraits<T>::store_f32(C, gm * N + gn, val);
++          }
++        }
++      }
++    }
++  }
++};
++
++template <typename T>
++struct GenEpilogue<T, 8, 8> {
++  static inline void write_row(
++      device const T* Cin,
++      device T* C,
++      constant AmdGemmParams& args,
++      thread const float (&row_acc)[8],
++      thread const float (&bvals)[8],
++      int64_t gm,
++      int64_t n_base,
++      uint n0,
++      uint n1,
++      bool has_row_bias,
++      bool has_beta) {
++    const int64_t N = args.N;
++    if (gm >= args.M) {
++      return;
++    }
++    const float alpha = args.alpha;
++    const float beta = args.beta;
++    #pragma unroll
++    for (int j = 0; j < 4; ++j) {
++      int64_t gn = n_base + int64_t(n0 + uint(j));
++      if (gn < N) {
++        float val = alpha * row_acc[j];
++        if (has_row_bias) {
++          val += bvals[j];
++        } else if (has_beta) {
++          val += beta * ElemTraits<T>::load_f32(Cin, gm * args.sc0 + gn * args.sc1);
++        }
++        ElemTraits<T>::store_f32(C, gm * N + gn, val);
++      }
++    }
++    #pragma unroll
++    for (int j = 0; j < 4; ++j) {
++      int64_t gn = n_base + int64_t(n1 + uint(j));
++      if (gn < N) {
++        float val = alpha * row_acc[j + 4];
++        if (has_row_bias) {
++          val += bvals[j + 4];
++        } else if (has_beta) {
++          val += beta * ElemTraits<T>::load_f32(Cin, gm * args.sc0 + gn * args.sc1);
++        }
++        ElemTraits<T>::store_f32(C, gm * N + gn, val);
++      }
++    }
++  }
++
++  static inline void store(
++      device const T* Cin,
++      device T* C,
++      constant AmdGemmParams& args,
++      thread const float (&acc)[8][8],
++      int64_t m_base,
++      int64_t n_base,
++      uint m0,
++      uint m1,
++      uint n0,
++      uint n1) {
++    const int64_t N = args.N;
++    const bool has_row_bias = (args.flags & 1u) != 0u;
++    const bool has_beta = (args.flags & 2u) != 0u;
++    const float beta = args.beta;
++
++    float bvals[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
++    if (has_row_bias) {
++      #pragma unroll
++      for (int j = 0; j < 4; ++j) {
++        int64_t gn0 = n_base + int64_t(n0 + uint(j));
++        if (gn0 < N) {
++          bvals[j] = beta * ElemTraits<T>::load_f32(Cin, gn0 * args.sc1);
++        }
++        int64_t gn1 = n_base + int64_t(n1 + uint(j));
++        if (gn1 < N) {
++          bvals[j + 4] = beta * ElemTraits<T>::load_f32(Cin, gn1 * args.sc1);
++        }
++      }
++    }
++    #pragma unroll
++    for (int i = 0; i < 4; ++i) {
++      write_row(Cin, C, args, acc[i], bvals, m_base + int64_t(m0 + uint(i)),
++                n_base, n0, n1, has_row_bias, has_beta);
++      write_row(Cin, C, args, acc[i + 4], bvals, m_base + int64_t(m1 + uint(i)),
++                n_base, n0, n1, has_row_bias, has_beta);
++    }
++  }
++};
++
++template <typename T, int BM, int BN, int BK, int TM, int TN, uint GSWIZ>
++inline void gemm_a_gen_impl(
++    device const T* A,
++    device const T* B,
++    device const T* Cin,
++    device T* C,
++    constant AmdGemmParams& args,
++    threadgroup ushort* As,
++    threadgroup ushort* Bs,
++    uint2 tgid_raw,
++    uint2 ntg,
++    uint tid) {
++  constexpr int TX = BN / TN;
++  constexpr int TY = BM / TM;
++  constexpr int NTH = TX * TY;
++  constexpr uint SA = uint(BM + 8);
++  constexpr uint SB = uint(BN + 8);
++
++  const uint2 tgid = (GSWIZ > 1u) ? swizzle_tg(tgid_raw, ntg, GSWIZ) : tgid_raw;
++  const int64_t M = args.M;
++  const int64_t N = args.N;
++  const int64_t K = args.K;
++  const int64_t sa0 = args.sa0;
++  const int64_t sa1 = args.sa1;
++  const int64_t sb0 = args.sb0;
++  const int64_t sb1 = args.sb1;
++  const bool a_trans = (args.flags & 4u) != 0u;
++  const bool b_trans = (args.flags & 8u) != 0u;
++
++  const int64_t m_base = int64_t(tgid.y) * int64_t(BM);
++  const int64_t n_base = int64_t(tgid.x) * int64_t(BN);
++  if (m_base >= M || n_base >= N) {
++    return;
++  }
++
++  const uint tx = tid % uint(TX);
++  const uint ty = tid / uint(TX);
++  const uint m0 = ty * 4u;
++  const uint m1 = m0 + uint(BM / 2);
++  const uint n0 = tx * 4u;
++  const uint n1 = n0 + uint(BN / 2);
++
++  constexpr int A_ELEMS = BM * BK;
++  constexpr int B_ELEMS = BN * BK;
++  constexpr int A_SC = (A_ELEMS + NTH - 1) / NTH;
++  constexpr int B_SC = (B_ELEMS + NTH - 1) / NTH;
++
++  float acc[TM][TN];
++  #pragma unroll
++  for (int i = 0; i < TM; ++i) {
++    #pragma unroll
++    for (int j = 0; j < TN; ++j) {
++      acc[i][j] = 0.0f;
++    }
++  }
++
++  for (int64_t k_base = 0; k_base < K; k_base += int64_t(BK)) {
++    for (int l = 0; l < A_SC; ++l) {
++      uint idx = tid + uint(l) * uint(NTH);
++      if (A_ELEMS % NTH == 0 || idx < uint(A_ELEMS)) {
++        uint lm = (!a_trans) ? (idx / uint(BK)) : (idx % uint(BM));
++        uint lk = (!a_trans) ? (idx % uint(BK)) : (idx / uint(BM));
++        int64_t gm = m_base + int64_t(lm);
++        int64_t gk = k_base + int64_t(lk);
++        As[lk * SA + lm] = (gm < M && gk < K) ? as_type<ushort>(A[gm * sa0 + gk * sa1]) : ushort(0);
++      }
++    }
++    for (int l = 0; l < B_SC; ++l) {
++      uint idx = tid + uint(l) * uint(NTH);
++      if (B_ELEMS % NTH == 0 || idx < uint(B_ELEMS)) {
++        uint ln = b_trans ? (idx / uint(BK)) : (idx % uint(BN));
++        uint lk = b_trans ? (idx % uint(BK)) : (idx / uint(BN));
++        int64_t gn = n_base + int64_t(ln);
++        int64_t gk = k_base + int64_t(lk);
++        Bs[lk * SB + ln] = (gn < N && gk < K) ? as_type<ushort>(B[gk * sb0 + gn * sb1]) : ushort(0);
++      }
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    ComputeTile<T, BM, BN, BK, TM, TN, false>::run(acc, As, Bs, m0, m1, n0, n1);
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++  }
++
++  GenEpilogue<T, TM, TN>::store(Cin, C, args, acc, m_base, n_base, m0, m1, n0, n1);
++}
++
++} // namespace amd_gemm
++
++// ============================================================================
++// Kernel Entry Points (globally unique amd_* names for bundled metallib)
++// ============================================================================
++
++#define DEFINE_AMD_GEMV_SIMD_FAST(SUFFIX, TYPE, MC)            \
++  kernel void amd_gemv_simd_fast_##SUFFIX(                     \
++      device const uint4* A [[buffer(0)]],                     \
++      device const uint4* B [[buffer(1)]],                     \
++      device const TYPE* Cin [[buffer(2)]],                    \
++      device TYPE* C [[buffer(3)]],                            \
++      constant AmdGemmParams& args [[buffer(4)]],              \
++      uint tgid_x [[threadgroup_position_in_grid]],            \
++      uint sl [[thread_index_in_simdgroup]],                   \
++      uint sid [[simdgroup_index_in_threadgroup]],             \
++      uint spt [[simdgroups_per_threadgroup]]) {               \
++    amd_gemm::gemv_simd_fast_impl<TYPE, MC>(                   \
++        A, B, Cin, C, args, tgid_x, sl, sid, spt);             \
++  }
++
++DEFINE_AMD_GEMV_SIMD_FAST(f16_m1, half, 1)
++DEFINE_AMD_GEMV_SIMD_FAST(f16_m2, half, 2)
++DEFINE_AMD_GEMV_SIMD_FAST(f16_m3, half, 3)
++DEFINE_AMD_GEMV_SIMD_FAST(f16_m4, half, 4)
++DEFINE_AMD_GEMV_SIMD_FAST(bf16_m1, ushort, 1)
++DEFINE_AMD_GEMV_SIMD_FAST(bf16_m2, ushort, 2)
++DEFINE_AMD_GEMV_SIMD_FAST(bf16_m3, ushort, 3)
++DEFINE_AMD_GEMV_SIMD_FAST(bf16_m4, ushort, 4)
++
++#define DEFINE_AMD_GEMV_SIMD_GEN(SUFFIX, TYPE, MC)             \
++  kernel void amd_gemv_simd_gen_##SUFFIX(                      \
++      device const TYPE* A [[buffer(0)]],                      \
++      device const TYPE* B [[buffer(1)]],                      \
++      device const TYPE* Cin [[buffer(2)]],                    \
++      device TYPE* C [[buffer(3)]],                            \
++      constant AmdGemmParams& args [[buffer(4)]],              \
++      uint tgid_x [[threadgroup_position_in_grid]],            \
++      uint sl [[thread_index_in_simdgroup]],                   \
++      uint sid [[simdgroup_index_in_threadgroup]],             \
++      uint spt [[simdgroups_per_threadgroup]]) {               \
++    amd_gemm::gemv_simd_gen_impl<TYPE, MC>(                    \
++        A, B, Cin, C, args, tgid_x, sl, sid, spt);             \
++  }
++
++DEFINE_AMD_GEMV_SIMD_GEN(f16_m1, half, 1)
++DEFINE_AMD_GEMV_SIMD_GEN(f16_m2, half, 2)
++DEFINE_AMD_GEMV_SIMD_GEN(f16_m3, half, 3)
++DEFINE_AMD_GEMV_SIMD_GEN(f16_m4, half, 4)
++DEFINE_AMD_GEMV_SIMD_GEN(bf16_m1, ushort, 1)
++DEFINE_AMD_GEMV_SIMD_GEN(bf16_m2, ushort, 2)
++DEFINE_AMD_GEMV_SIMD_GEN(bf16_m3, ushort, 3)
++DEFINE_AMD_GEMV_SIMD_GEN(bf16_m4, ushort, 4)
++
++kernel void amd_gemv_sub16_fast_f16_m1(
++    device const uint4* A [[buffer(0)]],
++    device const uint4* B [[buffer(1)]],
++    device const half* Cin [[buffer(2)]],
++    device half* C [[buffer(3)]],
++    constant AmdGemmParams& args [[buffer(4)]],
++    uint tgid_x [[threadgroup_position_in_grid]],
++    uint sl [[thread_index_in_simdgroup]],
++    uint sid [[simdgroup_index_in_threadgroup]],
++    uint spt [[simdgroups_per_threadgroup]]) {
++  amd_gemm::gemv_sub16_fast_m1_impl<half>(A, B, Cin, C, args, tgid_x, sl, sid, spt);
++}
++
++kernel void amd_gemv_sub16_fast_bf16_m1(
++    device const uint4* A [[buffer(0)]],
++    device const uint4* B [[buffer(1)]],
++    device const ushort* Cin [[buffer(2)]],
++    device ushort* C [[buffer(3)]],
++    constant AmdGemmParams& args [[buffer(4)]],
++    uint tgid_x [[threadgroup_position_in_grid]],
++    uint sl [[thread_index_in_simdgroup]],
++    uint sid [[simdgroup_index_in_threadgroup]],
++    uint spt [[simdgroups_per_threadgroup]]) {
++  amd_gemm::gemv_sub16_fast_m1_impl<ushort>(A, B, Cin, C, args, tgid_x, sl, sid, spt);
++}
++
++#define DEFINE_AMD_SKINNY_8X4(NAME, TYPE, WSHARE)              \
++  kernel void NAME(                                            \
++      device const uint4* A [[buffer(0)]],                     \
++      device const uint4* B [[buffer(1)]],                     \
++      device const TYPE* Cin [[buffer(2)]],                    \
++      device TYPE* C [[buffer(3)]],                            \
++      constant AmdGemmParams& args [[buffer(4)]],              \
++      uint2 tgid [[threadgroup_position_in_grid]],             \
++      uint sl [[thread_index_in_simdgroup]],                   \
++      uint sid [[simdgroup_index_in_threadgroup]],             \
++      uint spt [[simdgroups_per_threadgroup]]) {               \
++    amd_gemm::skinny_8x4_impl<TYPE, WSHARE>(                   \
++        A, B, Cin, C, args, tgid, sl, sid, spt);               \
++  }
++
++DEFINE_AMD_SKINNY_8X4(amd_skinny_wave_8x4_f16, half, false)
++DEFINE_AMD_SKINNY_8X4(amd_skinny_wave_8x4_bf16, ushort, false)
++DEFINE_AMD_SKINNY_8X4(amd_skinny_wshare_8x4_f16, half, true)
++DEFINE_AMD_SKINNY_8X4(amd_skinny_wshare_8x4_bf16, ushort, true)
++
++#define DEFINE_AMD_GEMM_SK(SUFFIX, TYPE, BM, BN, BK, TM, TN, BT, PF) \
++  kernel void amd_gemm_sk_##SUFFIX(                                  \
++      device const TYPE* A [[buffer(0)]],                            \
++      device const TYPE* B [[buffer(1)]],                            \
++      device float* Scratch [[buffer(2)]],                           \
++      constant AmdGemmParams& args [[buffer(3)]],                    \
++      uint3 tgid [[threadgroup_position_in_grid]],                   \
++      uint tid [[thread_index_in_threadgroup]]) {                    \
++    threadgroup ushort As[(BK) * ((BM) + 8)];                        \
++    threadgroup ushort Bs[(BK) * ((BN) + 8)];                        \
++    amd_gemm::gemm_sk_impl<TYPE, BM, BN, BK, TM, TN, BT, PF>(        \
++        A, B, Scratch, args, As, Bs, tgid, tid);                     \
++  }
++
++DEFINE_AMD_GEMM_SK(f16_32_nt, half, 32, 64, 32, 4, 8, true, false)
++DEFINE_AMD_GEMM_SK(f16_32_nn, half, 32, 64, 32, 4, 8, false, false)
++DEFINE_AMD_GEMM_SK(bf16_32_nt, ushort, 32, 64, 32, 4, 8, true, false)
++DEFINE_AMD_GEMM_SK(bf16_32_nn, ushort, 32, 64, 32, 4, 8, false, false)
++
++DEFINE_AMD_GEMM_SK(f16_64_nt, half, 64, 64, 32, 8, 8, true, true)
++DEFINE_AMD_GEMM_SK(f16_64_nn, half, 64, 64, 32, 8, 8, false, true)
++DEFINE_AMD_GEMM_SK(bf16_64_nt, ushort, 64, 64, 32, 8, 8, true, true)
++DEFINE_AMD_GEMM_SK(bf16_64_nn, ushort, 64, 64, 32, 8, 8, false, true)
++
++kernel void amd_splitk_reduce_f16(
++    device const float4* Scratch [[buffer(0)]],
++    device const half* Cin [[buffer(1)]],
++    device half* C [[buffer(2)]],
++    constant AmdGemmParams& args [[buffer(3)]],
++    uint gid [[thread_position_in_grid]]) {
++  amd_gemm::splitk_reduce_impl<half>(Scratch, Cin, C, args, gid);
++}
++
++kernel void amd_splitk_reduce_bf16(
++    device const float4* Scratch [[buffer(0)]],
++    device const ushort* Cin [[buffer(1)]],
++    device ushort* C [[buffer(2)]],
++    constant AmdGemmParams& args [[buffer(3)]],
++    uint gid [[thread_position_in_grid]]) {
++  amd_gemm::splitk_reduce_impl<ushort>(Scratch, Cin, C, args, gid);
++}
++
++#define DEFINE_AMD_GEMM_AF(SUFFIX, TYPE, BM, BN, BK, TM, TN, BT, PF, SW) \
++  kernel void amd_gemm_af_##SUFFIX(                                      \
++      device const TYPE* A [[buffer(0)]],                                \
++      device const TYPE* B [[buffer(1)]],                                \
++      device const TYPE* Cin [[buffer(2)]],                              \
++      device TYPE* C [[buffer(3)]],                                      \
++      constant AmdGemmParams& args [[buffer(4)]],                        \
++      uint2 tgid [[threadgroup_position_in_grid]],                       \
++      uint2 ntg [[threadgroups_per_grid]],                               \
++      uint tid [[thread_index_in_threadgroup]]) {                        \
++    threadgroup ushort As[(BK) * ((BM) + 8)];                            \
++    threadgroup ushort Bs[(BK) * ((BN) + 8)];                            \
++    amd_gemm::gemm_a_fast_impl<TYPE, BM, BN, BK, TM, TN, BT, PF, SW>(    \
++        A, B, Cin, C, args, As, Bs, tgid, ntg, tid);                     \
++  }
++
++DEFINE_AMD_GEMM_AF(f16_64_nt_m0, half, 64, 64, 32, 8, 8, true, false, 8u)
++DEFINE_AMD_GEMM_AF(f16_64_nt_pf, half, 64, 64, 32, 8, 8, true, true, 8u)
++DEFINE_AMD_GEMM_AF(f16_64_nn_m0, half, 64, 64, 32, 8, 8, false, false, 8u)
++DEFINE_AMD_GEMM_AF(bf16_64_nt_pf, ushort, 64, 64, 32, 8, 8, true, true, 8u)
++DEFINE_AMD_GEMM_AF(bf16_64_nn_pf, ushort, 64, 64, 32, 8, 8, false, true, 8u)
++
++DEFINE_AMD_GEMM_AF(f16_32_nn, half, 32, 64, 32, 4, 4, false, true, 1u)
++DEFINE_AMD_GEMM_AF(bf16_32_nn, ushort, 32, 64, 32, 4, 4, false, true, 1u)
++DEFINE_AMD_GEMM_AF(f16_16_nn, half, 16, 64, 32, 4, 4, false, false, 1u)
++DEFINE_AMD_GEMM_AF(bf16_16_nn, ushort, 16, 64, 32, 4, 4, false, false, 1u)
++DEFINE_AMD_GEMM_AF(f16_8_nn, half, 8, 64, 64, 2, 4, false, false, 1u)
++DEFINE_AMD_GEMM_AF(bf16_8_nn, ushort, 8, 64, 64, 2, 4, false, false, 1u)
++
++// BF16 float-LDS 64x64x16 NN fast path (8.7 KB LDS, zero inner-loop bf16 unpack).
++kernel void amd_gemm_af_bf16_64_nn_flds(
++    device const ushort* A [[buffer(0)]],
++    device const ushort* B [[buffer(1)]],
++    device const ushort* Cin [[buffer(2)]],
++    device ushort* C [[buffer(3)]],
++    constant AmdGemmParams& args [[buffer(4)]],
++    uint2 tgid_raw [[threadgroup_position_in_grid]],
++    uint2 ntg [[threadgroups_per_grid]],
++    uint tid [[thread_index_in_threadgroup]]) {
++  constexpr int BM = 64, BN = 64, BK = 16, SA = BM + 4, SB = BN + 4;
++  threadgroup float As[BK * SA];
++  threadgroup float Bs[BK * SB];
++
++  const uint2 tgid = amd_gemm::swizzle_tg(tgid_raw, ntg, 8u);
++  const uint K = uint(args.K);
++  const uint sa0 = uint(args.sa0);
++  const uint sb0 = uint(args.sb0);
++
++  const uint m_base = tgid.y * 64u;
++  const uint n_base = tgid.x * 64u;
++  const uint tx = tid & 7u;
++  const uint ty = tid >> 3;
++  const uint m0 = ty * 4u;
++  const uint m1 = m0 + 32u;
++  const uint n0 = tx * 4u;
++  const uint n1 = n0 + 32u;
++
++  float acc[8][8];
++  #pragma unroll
++  for (int i = 0; i < 8; ++i) {
++    #pragma unroll
++    for (int j = 0; j < 8; ++j) {
++      acc[i][j] = 0.0f;
++    }
++  }
++
++  for (uint k_base = 0u; k_base < K; k_base += 16u) {
++    #pragma unroll
++    for (int l = 0; l < 2; ++l) {
++      uint idx = tid + uint(l) * 64u;
++      uint lm = idx >> 1;
++      uint lk8 = (idx & 1u) << 3;
++      uint4 raw = *(device const uint4*)(A + ulong(m_base + lm) * ulong(sa0) + ulong(k_base + lk8));
++      float4 lo = amd_gemm::bf16_u2_to_f4(raw.xy);
++      float4 hi = amd_gemm::bf16_u2_to_f4(raw.zw);
++      As[(lk8 + 0u) * SA + lm] = lo.x;
++      As[(lk8 + 1u) * SA + lm] = lo.y;
++      As[(lk8 + 2u) * SA + lm] = lo.z;
++      As[(lk8 + 3u) * SA + lm] = lo.w;
++      As[(lk8 + 4u) * SA + lm] = hi.x;
++      As[(lk8 + 5u) * SA + lm] = hi.y;
++      As[(lk8 + 6u) * SA + lm] = hi.z;
++      As[(lk8 + 7u) * SA + lm] = hi.w;
++    }
++    #pragma unroll
++    for (int l = 0; l < 2; ++l) {
++      uint idx = tid + uint(l) * 64u;
++      uint lk = idx >> 3;
++      uint ln8 = (idx & 7u) << 3;
++      uint4 raw = *(device const uint4*)(B + ulong(k_base + lk) * ulong(sb0) + ulong(n_base + ln8));
++      *(threadgroup float4*)(Bs + lk * SB + ln8 + 0u) = amd_gemm::bf16_u2_to_f4(raw.xy);
++      *(threadgroup float4*)(Bs + lk * SB + ln8 + 4u) = amd_gemm::bf16_u2_to_f4(raw.zw);
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    #pragma unroll
++    for (int k = 0; k < 16; ++k) {
++      float4 a0 = *(threadgroup float4*)(As + k * SA + m0);
++      float4 a1 = *(threadgroup float4*)(As + k * SA + m1);
++      float4 b0 = *(threadgroup float4*)(Bs + k * SB + n0);
++      float4 b1 = *(threadgroup float4*)(Bs + k * SB + n1);
++      float av[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
++      float bv[8] = {b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w};
++      #pragma unroll
++      for (int i = 0; i < 8; ++i) {
++        #pragma unroll
++        for (int j = 0; j < 8; ++j) {
++          acc[i][j] = fma(av[i], bv[j], acc[i][j]);
++        }
++      }
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++  }
++
++  amd_gemm::FastEpilogue<ushort, 8, 8>::store(Cin, C, args, acc, m_base, n_base, m0, m1, n0, n1);
++}
++
++#define DEFINE_AMD_GEMM_AG(SUFFIX, TYPE, BM, BN, BK, TM, TN, SW) \
++  kernel void amd_gemm_ag_##SUFFIX(                              \
++      device const TYPE* A [[buffer(0)]],                        \
++      device const TYPE* B [[buffer(1)]],                        \
++      device const TYPE* Cin [[buffer(2)]],                      \
++      device TYPE* C [[buffer(3)]],                              \
++      constant AmdGemmParams& args [[buffer(4)]],                \
++      uint2 tgid [[threadgroup_position_in_grid]],               \
++      uint2 ntg [[threadgroups_per_grid]],                       \
++      uint tid [[thread_index_in_threadgroup]]) {                \
++    threadgroup ushort As[(BK) * ((BM) + 8)];                    \
++    threadgroup ushort Bs[(BK) * ((BN) + 8)];                    \
++    amd_gemm::gemm_a_gen_impl<TYPE, BM, BN, BK, TM, TN, SW>(     \
++        A, B, Cin, C, args, As, Bs, tgid, ntg, tid);             \
++  }
++
++DEFINE_AMD_GEMM_AG(f16_64, half, 64, 64, 32, 8, 8, 8u)
++DEFINE_AMD_GEMM_AG(bf16_64, ushort, 64, 64, 32, 8, 8, 8u)
++DEFINE_AMD_GEMM_AG(f16_16, half, 16, 64, 32, 4, 4, 1u)
++DEFINE_AMD_GEMM_AG(bf16_16, ushort, 16, 64, 32, 4, 4, 1u)
+diff --git a/aten/src/ATen/native/mps/operations/LinearAlgebra.mm b/aten/src/ATen/native/mps/operations/LinearAlgebra.mm
+--- a/aten/src/ATen/native/mps/operations/LinearAlgebra.mm
++++ b/aten/src/ATen/native/mps/operations/LinearAlgebra.mm
+@@ -9,6 +9,7 @@
+ #include <ATen/native/Resize.h>
+ #include <ATen/native/mps/MPSGraphSequoiaOps.h>
+ #include <ATen/native/mps/OperationUtils.h>
++#include <ATen/native/mps/kernels/AmdGemm.h>
+ #include <ATen/native/mps/kernels/LinearAlgebra.h>
+ 
+ #include <fmt/format.h>
+@@ -62,6 +63,14 @@ static auto& lib = MetalShaderLibrary::getBundledLibrary();
+ #include <ATen/native/mps/LinearAlgebra_metallib.h>
+ #endif
+ 
++namespace amd_gemm_shader {
++#ifndef PYTORCH_JIT_COMPILE_SHADERS
++static auto& lib = MetalShaderLibrary::getBundledLibrary();
++#else
++#include <ATen/native/mps/AmdGemm_metallib.h>
++#endif
++} // namespace amd_gemm_shader
++
+ // Union to hold alpha and beta scalar values in the appropriate type for Metal kernels
+ union AlphaBeta {
+   std::array<int64_t, 2> i64;
+@@ -780,6 +789,421 @@ static void amd_half_bmm_via_fp32(const Tensor& batch1,
+   }
+ }
+ 
++// Choose K-split factor for RDNA1 (20 CUs): target ~256-320 TGs when under-saturated.
++static uint32_t amd_gemm_choose_sk(int64_t M, int64_t N, int64_t K, int64_t bm) {
++  const int64_t ntg_2d = ((N + 63) >> 6) * ((M + bm - 1) / bm);
++  const int64_t total_kt = K >> 5;
++  const int64_t max_sk = std::min<int64_t>(8, total_kt >> 3);
++  if (max_sk < 2) {
++    return 1;
++  }
++  int64_t sk = 1;
++  if (bm == 32) {
++    if (ntg_2d >= 256) {
++      return 1;
++    }
++    sk = std::max<int64_t>(2, (256 + ntg_2d - 1) / ntg_2d);
++  } else {
++    if (ntg_2d <= 64) {
++      sk = 5;
++    } else if (ntg_2d <= 128) {
++      sk = 2;
++    } else if (M <= 64 && ntg_2d <= 192) {
++      sk = (total_kt >= 128) ? 4 : 2;
++    } else {
++      return 1;
++    }
++  }
++  return static_cast<uint32_t>(std::min(sk, max_sk));
++}
++
++static void amd_gemm_launch_single(const std::string& kernel_name,
++                                   const Tensor& mat1,
++                                   const Tensor& mat2,
++                                   const Tensor& cin_buf,
++                                   Tensor& output,
++                                   const AmdGemmParams& params,
++                                   MTLSize grid,
++                                   MTLSize tg) {
++  using namespace mps;
++  MPSStream* stream = getCurrentMPSStream();
++  dispatch_sync_with_rethrow(stream->queue(), ^() {
++    @autoreleasepool {
++      id<MTLComputeCommandEncoder> enc = stream->commandEncoder();
++      auto pso = amd_gemm_shader::lib.getPipelineStateForFunc(kernel_name);
++      getMPSProfiler().beginProfileKernel(pso, kernel_name, {mat1, mat2});
++      [enc setComputePipelineState:pso];
++      mtl_setArgs(enc, mat1, mat2, cin_buf, output, params);
++      [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
++      getMPSProfiler().endProfileKernel(pso);
++    }
++  });
++}
++
++static void amd_gemm_launch_splitk(const Tensor& mat1,
++                                   const Tensor& mat2,
++                                   const Tensor& cin_buf,
++                                   Tensor& output,
++                                   AmdGemmParams params,
++                                   const char* dt,
++                                   const char* lay,
++                                   int64_t bm_sk,
++                                   uint32_t sk) {
++  using namespace mps;
++  const int64_t M = params.M;
++  const int64_t N = params.N;
++  Tensor scratch = at::empty({static_cast<int64_t>(sk) * M * N}, mat1.options().dtype(kFloat));
++  params.sk_splits = sk;
++  const std::string p1_name = fmt::format("amd_gemm_sk_{}_{}_{}", dt, bm_sk, lay);
++  const std::string p2_name = fmt::format("amd_splitk_reduce_{}", dt);
++  const NSUInteger ntg_x = static_cast<NSUInteger>(N >> 6);
++  const NSUInteger ntg_y = static_cast<NSUInteger>((M + bm_sk - 1) / bm_sk);
++  const uint64_t tot4 = static_cast<uint64_t>((M * N) >> 2);
++  const NSUInteger red_tg = static_cast<NSUInteger>((tot4 + 255) / 256);
++
++  MPSStream* stream = getCurrentMPSStream();
++  dispatch_sync_with_rethrow(stream->queue(), ^() {
++    @autoreleasepool {
++      id<MTLComputeCommandEncoder> enc = stream->commandEncoder();
++      auto pso1 = amd_gemm_shader::lib.getPipelineStateForFunc(p1_name);
++      getMPSProfiler().beginProfileKernel(pso1, p1_name, {mat1, mat2});
++      [enc setComputePipelineState:pso1];
++      mtl_setArgs(enc, mat1, mat2, scratch, params);
++      [enc dispatchThreadgroups:MTLSizeMake(ntg_x, ntg_y, sk) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
++      getMPSProfiler().endProfileKernel(pso1);
++
++      auto pso2 = amd_gemm_shader::lib.getPipelineStateForFunc(p2_name);
++      getMPSProfiler().beginProfileKernel(pso2, p2_name, {scratch, output});
++      [enc setComputePipelineState:pso2];
++      mtl_setArgs(enc, scratch, cin_buf, output, params);
++      [enc dispatchThreadgroups:MTLSizeMake(red_tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
++      getMPSProfiler().endProfileKernel(pso2);
++    }
++  });
++}
++
++// Custom Metal fp16/bf16 GEMM/GEMV/skinny/Split-K dispatch for discrete AMD GPUs (non-Apple7).
++// Accumulates in fp32 with one final rounding. Returns true if handled; otherwise callers fall
++// through to the patch-09 fp32 fallback. PYTORCH_MPS_AMD_GEMM=0 disables these kernels entirely.
++static bool try_amd_half_gemm(const Tensor& mat1,
++                              const Tensor& mat2,
++                              const Tensor& bias,
++                              const Scalar& beta,
++                              const Scalar& alpha,
++                              Tensor& output) {
++  static const bool enabled = !at::mps::is_apple_family_or_newer(at::mps::AppleGPUFamily::APPLE_7_PLUS) &&
++      c10::utils::get_env("PYTORCH_MPS_AMD_GEMM").value_or("1") != "0";
++  if (!enabled) {
++    return false;
++  }
++
++  const auto dtype = mat1.scalar_type();
++  if ((dtype != kHalf && dtype != kBFloat16) || mat2.scalar_type() != dtype || output.scalar_type() != dtype) {
++    return false;
++  }
++  const bool has_cin = bias.defined() && (beta.toDouble() != 0.0);
++  if (has_cin && bias.scalar_type() != dtype) {
++    return false;
++  }
++  if (!output.is_contiguous() || mat1.is_neg() || mat2.is_neg() || output.is_neg() || mat1.is_conj() ||
++      mat2.is_conj() || output.is_conj() || (has_cin && (bias.is_neg() || bias.is_conj()))) {
++    return false;
++  }
++
++  const int64_t M = mat1.size(0);
++  const int64_t K = mat1.size(1);
++  const int64_t N = mat2.size(1);
++  if (M <= 0 || N <= 0 || K <= 0) {
++    return false;
++  }
++
++  // Handle addmm output aliasing inputs (mm already computes out-of-place before reaching here).
++  if (output.is_alias_of(mat1) || output.is_alias_of(mat2)) {
++    Tensor tmp = at::empty({M, N}, output.options());
++    if (try_amd_half_gemm(mat1, mat2, bias, beta, alpha, tmp)) {
++      output.copy_(tmp);
++      return true;
++    }
++    return false;
++  }
++
++  Tensor bias_copy;
++  if (has_cin && output.is_alias_of(bias)) {
++    const bool same_elem_layout = (bias.storage_offset() == output.storage_offset()) &&
++        (bias.stride(1) == output.stride(1)) && (M == 1 || bias.stride(0) == output.stride(0));
++    if (!same_elem_layout) {
++      bias_copy = (bias.stride(0) == 0) ? bias.slice(0, 0, 1).clone().expand({M, N}) : bias.clone();
++    }
++  }
++  const Tensor& bias_ref = bias_copy.defined() ? bias_copy : bias;
++
++  const int64_t sa0 = mat1.stride(0);
++  const int64_t sa1 = mat1.stride(1);
++  const int64_t sb0 = mat2.stride(0);
++  const int64_t sb1 = mat2.stride(1);
++  const int64_t sc0 = has_cin ? bias_ref.stride(0) : 0;
++  const int64_t sc1 = has_cin ? bias_ref.stride(1) : 0;
++
++  constexpr int64_t kMaxDim = 1LL << 26;
++  if (M > kMaxDim || N > kMaxDim || K > kMaxDim || sa0 < 0 || sa1 < 0 || sb0 < 0 || sb1 < 0 || sc0 < 0 || sc1 < 0 ||
++      sa0 > kMaxDim || sa1 > kMaxDim || sb0 > kMaxDim || sb1 > kMaxDim) {
++    return false;
++  }
++  if ((M > 1 || K > 1) && sa0 != 1 && sa1 != 1) {
++    return false;
++  }
++  if ((K > 1 || N > 1) && sb0 != 1 && sb1 != 1) {
++    return false;
++  }
++
++  const int64_t a_off = mat1.storage_offset();
++  const int64_t b_off = mat2.storage_offset();
++  const bool out_vec4 = (output.storage_offset() & 3) == 0;
++
++  const bool b_k_contig = (sb0 == 1);
++  const bool a_trans = (sa0 == 1) && (M > 1) && (sa1 != 1);
++  const bool b_trans = (sb0 == 1) && (N == 1 || sb1 != 1);
++
++  const bool a_vec8_n = (sa1 == 1) && (M <= 1 || (sa0 & 7) == 0) && ((a_off & 7) == 0);
++  const bool b_vec8_t = (sb0 == 1) && (N <= 1 || (sb1 & 7) == 0) && ((b_off & 7) == 0);
++  const bool b_vec8_n = (sb1 == 1) && (K <= 1 || (sb0 & 7) == 0) && ((b_off & 7) == 0);
++
++  const bool gemv_fast_ok = a_vec8_n && b_vec8_t && (K >= 8) && ((K & 7) == 0);
++  const bool skinny_ok = gemv_fast_ok;
++  const bool a_fast_ok = (!a_trans) && a_vec8_n;
++  const bool b_fast_ok = b_trans ? b_vec8_t : b_vec8_n;
++  const bool sk_ok = a_fast_ok && b_fast_ok && out_vec4 && ((N & 63) == 0) && ((K & 31) == 0) && (K >= 256);
++
++  auto can_fast = [&](int64_t bm, int64_t bn, int64_t bk) -> bool {
++    return a_fast_ok && b_fast_ok && out_vec4 && (M % bm == 0) && (N % bn == 0) && (K % bk == 0);
++  };
++
++  // Large bf16 NT linear (M >= 1600, N,K >= 2048): patch-09 fp32 SGEMM is faster on RDNA1.
++  if (dtype == kBFloat16 && b_trans && M >= 1600 && N >= 2048 && K >= 2048) {
++    return false;
++  }
++
++  const bool is_f16 = (dtype == kHalf);
++  const char* dt = is_f16 ? "f16" : "bf16";
++  const char* lay = b_trans ? "nt" : "nn";
++
++  const bool has_row_bias = has_cin && (sc0 == 0 || M == 1);
++  const bool has_beta_2d = has_cin && !has_row_bias;
++  const uint32_t flags = (has_row_bias ? 1u : 0u) | (has_beta_2d ? 2u : 0u) | (a_trans ? 4u : 0u) | (b_trans ? 8u : 0u);
++
++  AmdGemmParams params{M, N, K, sa0, sa1, sb0, sb1, sc0, sc1, flags, 1u, alpha.toFloat(), beta.toFloat()};
++  const Tensor& cin_buf = has_cin ? bias_ref : mat1;
++
++  auto launch_wshare = [&]() {
++    const int64_t mw = std::min<int64_t>((M + 7) / 8, 4);
++    const NSUInteger tg_x = static_cast<NSUInteger>(mw * 32);
++    const NSUInteger ntg_x = static_cast<NSUInteger>((N + 3) / 4);
++    const NSUInteger ntg_y = static_cast<NSUInteger>((M + mw * 8 - 1) / (mw * 8));
++    amd_gemm_launch_single(
++        fmt::format("amd_skinny_wshare_8x4_{}", dt),
++        mat1,
++        mat2,
++        cin_buf,
++        output,
++        params,
++        MTLSizeMake(ntg_x, ntg_y, 1),
++        MTLSizeMake(tg_x, 1, 1));
++  };
++
++  auto launch_af64 = [&]() {
++    std::string kname;
++    if (is_f16) {
++      if (b_trans && M <= 256) {
++        kname = "amd_gemm_af_f16_64_nt_pf";
++      } else {
++        kname = fmt::format("amd_gemm_af_f16_64_{}_m0", lay);
++      }
++    } else {
++      if (!b_trans && M <= 2048) {
++        kname = "amd_gemm_af_bf16_64_nn_flds";
++      } else {
++        kname = fmt::format("amd_gemm_af_bf16_64_{}_pf", lay);
++      }
++    }
++    amd_gemm_launch_single(
++        kname,
++        mat1,
++        mat2,
++        cin_buf,
++        output,
++        params,
++        MTLSizeMake(static_cast<NSUInteger>(N >> 6), static_cast<NSUInteger>(M >> 6), 1),
++        MTLSizeMake(8, 8, 1));
++  };
++
++  // 1. Decode GEMV (M <= 4, B K-contiguous)
++  if (M <= 4 && b_k_contig) {
++    if (M == 1 && K >= 8192 && gemv_fast_ok) {
++      amd_gemm_launch_single(
++          fmt::format("amd_gemv_sub16_fast_{}_m1", dt),
++          mat1,
++          mat2,
++          cin_buf,
++          output,
++          params,
++          MTLSizeMake(static_cast<NSUInteger>((N + 15) / 16), 1, 1),
++          MTLSizeMake(256, 1, 1));
++    } else if (gemv_fast_ok) {
++      amd_gemm_launch_single(
++          fmt::format("amd_gemv_simd_fast_{}_m{}", dt, M),
++          mat1,
++          mat2,
++          cin_buf,
++          output,
++          params,
++          MTLSizeMake(static_cast<NSUInteger>((N + 3) / 4), 1, 1),
++          MTLSizeMake(128, 1, 1));
++    } else {
++      amd_gemm_launch_single(
++          fmt::format("amd_gemv_simd_gen_{}_m{}", dt, M),
++          mat1,
++          mat2,
++          cin_buf,
++          output,
++          params,
++          MTLSizeMake(static_cast<NSUInteger>((N + 3) / 4), 1, 1),
++          MTLSizeMake(128, 1, 1));
++    }
++    return true;
++  }
++
++  // 2. Small-M skinny & Split-K paths (M = 5..128)
++  if (M >= 5 && M <= 8) {
++    if (skinny_ok) {
++      amd_gemm_launch_single(
++          fmt::format("amd_skinny_wave_8x4_{}", dt),
++          mat1,
++          mat2,
++          cin_buf,
++          output,
++          params,
++          MTLSizeMake(static_cast<NSUInteger>((N + 15) / 16), static_cast<NSUInteger>((M + 7) / 8), 1),
++          MTLSizeMake(128, 1, 1));
++      return true;
++    }
++    if (!b_trans && can_fast(8, 64, 64)) {
++      amd_gemm_launch_single(
++          fmt::format("amd_gemm_af_{}_8_nn", dt),
++          mat1,
++          mat2,
++          cin_buf,
++          output,
++          params,
++          MTLSizeMake(static_cast<NSUInteger>(N >> 6), static_cast<NSUInteger>(M >> 3), 1),
++          MTLSizeMake(16, 4, 1));
++      return true;
++    }
++  } else if (M >= 9 && M <= 24) {
++    if (skinny_ok) {
++      launch_wshare();
++      return true;
++    }
++    if (!b_trans && M <= 12 && can_fast(8, 64, 64)) {
++      amd_gemm_launch_single(
++          fmt::format("amd_gemm_af_{}_8_nn", dt),
++          mat1,
++          mat2,
++          cin_buf,
++          output,
++          params,
++          MTLSizeMake(static_cast<NSUInteger>(N >> 6), static_cast<NSUInteger>(M >> 3), 1),
++          MTLSizeMake(16, 4, 1));
++      return true;
++    }
++    if (!b_trans && M > 12 && can_fast(16, 64, 32)) {
++      amd_gemm_launch_single(
++          fmt::format("amd_gemm_af_{}_16_nn", dt),
++          mat1,
++          mat2,
++          cin_buf,
++          output,
++          params,
++          MTLSizeMake(static_cast<NSUInteger>(N >> 6), static_cast<NSUInteger>(M >> 4), 1),
++          MTLSizeMake(16, 4, 1));
++      return true;
++    }
++  } else if (M >= 25 && M <= 32) {
++    if (sk_ok) {
++      const uint32_t sk = amd_gemm_choose_sk(M, N, K, 32);
++      if (sk >= 2) {
++        amd_gemm_launch_splitk(mat1, mat2, cin_buf, output, params, dt, lay, 32, sk);
++        return true;
++      }
++    }
++    if (skinny_ok) {
++      launch_wshare();
++      return true;
++    }
++    if (!b_trans && can_fast(32, 64, 32)) {
++      amd_gemm_launch_single(
++          fmt::format("amd_gemm_af_{}_32_nn", dt),
++          mat1,
++          mat2,
++          cin_buf,
++          output,
++          params,
++          MTLSizeMake(static_cast<NSUInteger>(N >> 6), static_cast<NSUInteger>(M >> 5), 1),
++          MTLSizeMake(16, 8, 1));
++      return true;
++    }
++  } else if (M >= 33 && M <= 128) {
++    if (sk_ok) {
++      const uint32_t sk = amd_gemm_choose_sk(M, N, K, 64);
++      if (sk >= 2) {
++        amd_gemm_launch_splitk(mat1, mat2, cin_buf, output, params, dt, lay, 64, sk);
++        return true;
++      }
++    }
++    if (M <= 64 && skinny_ok && !can_fast(64, 64, 32)) {
++      launch_wshare();
++      return true;
++    }
++    if (can_fast(64, 64, 32)) {
++      launch_af64();
++      return true;
++    }
++  } else if (M > 128) {
++    if (can_fast(64, 64, 32)) {
++      launch_af64();
++      return true;
++    }
++  }
++
++  // 3. Non-vectorized fallback: when patch-09 handles this shape in fp32 (e.g. TN/TT, unaligned
++  // large M/N), fall through to patch-09 (~2.3 TF). Only use our general edge kernel on shapes
++  // that patch-09 leaves to native MPSGraph (where MPSGraph accumulates in fp16 or stalls).
++  if (amd_half_gemm_via_fp32(mat1, mat2)) {
++    return false;
++  }
++  if (M <= 48) {
++    amd_gemm_launch_single(
++        fmt::format("amd_gemm_ag_{}_16", dt),
++        mat1,
++        mat2,
++        cin_buf,
++        output,
++        params,
++        MTLSizeMake(static_cast<NSUInteger>((N + 63) / 64), static_cast<NSUInteger>((M + 15) / 16), 1),
++        MTLSizeMake(16, 4, 1));
++  } else {
++    amd_gemm_launch_single(
++        fmt::format("amd_gemm_ag_{}_64", dt),
++        mat1,
++        mat2,
++        cin_buf,
++        output,
++        params,
++        MTLSizeMake(static_cast<NSUInteger>((N + 63) / 64), static_cast<NSUInteger>((M + 63) / 64), 1),
++        MTLSizeMake(8, 8, 1));
++  }
++  return true;
++}
++
+ static Tensor& mm_out_mps_impl(const Tensor& self, const Tensor& other, Tensor& output) {
+   using namespace mps;
+   static const bool is_macOS_15_0_or_newer = is_macos_13_or_newer(MacOSVersion::MACOS_VER_15_0_PLUS);
+@@ -810,6 +1234,10 @@ static Tensor& mm_out_mps_impl(const Tensor& self, const Tensor& other, Tensor&
+     return output;
+   }
+ 
++  if (try_amd_half_gemm(self, other, Tensor(), 0, 1, output)) {
++    return output;
++  }
++
+   if (amd_half_gemm_via_fp32(self, other)) {
+     amd_half_mm_via_fp32(self, other, Tensor(), 1, 1, output);
+     return output;
+@@ -1034,6 +1462,10 @@ static Tensor& addmm_out_mps_impl(const Tensor& bias,
+     return output;
+   }
+ 
++  if (try_amd_half_gemm(self, other, *bias_, beta, alpha, output)) {
++    return output;
++  }
++
+   if (amd_half_gemm_via_fp32(self, other)) {
+     amd_half_mm_via_fp32(self, other, *bias_, beta, alpha, output);
+     return output;

@@ -1,0 +1,137 @@
+diff --git a/aten/src/ATen/native/mps/kernels/Indexing.metal b/aten/src/ATen/native/mps/kernels/Indexing.metal
+index a71580bf..3dd11453 100644
+--- a/aten/src/ATen/native/mps/kernels/Indexing.metal
++++ b/aten/src/ATen/native/mps/kernels/Indexing.metal
+@@ -431,13 +431,17 @@ kernel void flip_direct(
+     const device void* input [[buffer(1)]],
+     constant int* output_strides [[buffer(2)]],
+     constant int* input_strides [[buffer(3)]],
++    constant long& input_base [[buffer(4)]],
+     uint3 tid [[thread_position_in_grid]]) {
++  // `input` is bound at the lowest address the flipped view touches and
++  // input_base (>= 0) re-centers it, so no access lands before the bound
++  // offset: discrete AMD GPUs return 0 for reads below a buffer's bind offset.
+   const int output_offset = int(tid.x) * output_strides[0] +
+       int(tid.y) * output_strides[1] + int(tid.z) * output_strides[2];
+-  const int input_offset = int(tid.x) * input_strides[0] +
+-      int(tid.y) * input_strides[1] + int(tid.z) * input_strides[2];
++  const long input_offset = input_base + long(tid.x) * input_strides[0] +
++      long(tid.y) * input_strides[1] + long(tid.z) * input_strides[2];
+   ref_at_offs<T>(output, long(output_offset)) =
+-      val_at_offs<T>(input, long(input_offset));
++      val_at_offs<T>(input, input_offset);
+ }
+ 
+ template <typename T>
+@@ -448,17 +452,18 @@ kernel void flip(
+     constant int* output_strides [[buffer(3)]],
+     constant int* input_strides [[buffer(4)]],
+     constant uint& ndim [[buffer(5)]],
++    constant long& input_base [[buffer(6)]],
+     uint tid [[thread_position_in_grid]]) {
+   uint linear_idx = tid;
+   int output_offset = 0;
+-  int input_offset = 0;
++  long input_offset = input_base; // see flip_direct
+ 
+   for (uint dim = 0; dim < ndim; dim++) {
+     const uint size = sizes[dim];
+     const uint coord = safe_mod(linear_idx, size);
+     linear_idx /= size;
+     output_offset += coord * output_strides[dim];
+-    input_offset += coord * input_strides[dim];
++    input_offset += long(coord) * input_strides[dim];
+   }
+ 
+   ref_at_offs<T>(output, output_offset) = val_at_offs<T>(input, input_offset);
+@@ -466,7 +471,12 @@ kernel void flip(
+ 
+ #define REGISTER_FLIP_OP(SUFFIX, T)                                           \
+   template [[host_name("flip_direct_" #SUFFIX)]] kernel void flip_direct<T>(  \
+-      device void*, const device void*, constant int*, constant int*, uint3); \
++      device void*,                                                           \
++      const device void*,                                                     \
++      constant int*,                                                          \
++      constant int*,                                                          \
++      constant long&,                                                         \
++      uint3);                                                                 \
+   template [[host_name("flip_" #SUFFIX)]] kernel void flip<T>(                \
+       device void*,                                                           \
+       const device void*,                                                     \
+@@ -474,6 +484,7 @@ kernel void flip(
+       constant int*,                                                          \
+       constant int*,                                                          \
+       constant uint&,                                                         \
++      constant long&,                                                         \
+       uint);
+ 
+ REGISTER_FLIP_OP(8bit, char);
+diff --git a/aten/src/ATen/native/mps/operations/Indexing.mm b/aten/src/ATen/native/mps/operations/Indexing.mm
+index 1f1b74e1..41b7a6c1 100644
+--- a/aten/src/ATen/native/mps/operations/Indexing.mm
++++ b/aten/src/ATen/native/mps/operations/Indexing.mm
+@@ -512,11 +512,35 @@ static void flip_kernel_mps(TensorIterator& iter, const bool quantized) {
+   c10::SmallVector<uint32_t> sizes(metadata_ndim);
+   c10::SmallVector<int32_t> output_strides(metadata_ndim);
+   c10::SmallVector<int32_t> input_strides(metadata_ndim);
++  // flip_out (TensorTransformations.cpp) points the *output* at the far end of every flipped
++  // dim and negates its stride, so the kernel writes below the output's bind offset. Discrete
++  // AMD GPUs drop writes (and zero reads) below a buffer's bind offset, which silently left most
++  // of the flipped output unwritten. Undo that per dim: walk the output forward and the input
++  // backward instead (out[i] = in[n-1-i] either way), then bind the input at the lowest address
++  // it touches and pass the (non-negative) distance back to its start as input_base.
++  int64_t output_offset = static_cast<int64_t>(iter_tensor_offset(iter, 0));
++  int64_t input_offset = static_cast<int64_t>(iter_tensor_offset(iter, 1));
++  int64_t input_neg_extent = 0;
+   for (const auto dim : c10::irange(ndim)) {
+-    sizes[dim] = static_cast<uint32_t>(iter.shape()[dim]);
+-    output_strides[dim] = static_cast<int32_t>(iter.strides(0)[dim]);
+-    input_strides[dim] = static_cast<int32_t>(iter.strides(1)[dim]);
++    const int64_t size = iter.shape()[dim];
++    int64_t out_stride = iter.strides(0)[dim];
++    int64_t in_stride = iter.strides(1)[dim];
++    if (out_stride < 0 && size > 0) {
++      output_offset += (size - 1) * out_stride;
++      out_stride = -out_stride;
++      input_offset += (size - 1) * in_stride;
++      in_stride = -in_stride;
++    }
++    if (in_stride < 0 && size > 0) {
++      input_neg_extent += (size - 1) * in_stride;
++    }
++    sizes[dim] = static_cast<uint32_t>(size);
++    output_strides[dim] = static_cast<int32_t>(out_stride);
++    input_strides[dim] = static_cast<int32_t>(in_stride);
+   }
++  const int64_t input_base = -input_neg_extent;
++  const int64_t input_bind_offset = input_offset + input_neg_extent;
++  TORCH_INTERNAL_ASSERT(output_offset >= 0 && input_bind_offset >= 0, "flip: negative bind offset");
+ 
+   auto stream = getCurrentMPSStream();
+   dispatch_sync_with_rethrow(stream->queue(), ^() {
+@@ -524,9 +548,14 @@ static void flip_kernel_mps(TensorIterator& iter, const bool quantized) {
+       auto compute_encoder = stream->commandEncoder();
+       getMPSProfiler().beginProfileKernel(pipeline_state, "flip", {input}, stream);
+       [compute_encoder setComputePipelineState:pipeline_state];
+-      bind_iter_tensors(compute_encoder, iter, 2);
++      [compute_encoder setBuffer:getMTLBufferStorage(iter.tensor_base(0))
++                          offset:static_cast<NSUInteger>(output_offset)
++                         atIndex:0];
++      [compute_encoder setBuffer:getMTLBufferStorage(iter.tensor_base(1))
++                          offset:static_cast<NSUInteger>(input_bind_offset)
++                         atIndex:1];
+       if (use_direct_grid) {
+-        mtl_setArgs<2>(compute_encoder, output_strides, input_strides);
++        mtl_setArgs<2>(compute_encoder, output_strides, input_strides, input_base);
+         const auto grid_x = static_cast<NSUInteger>(iter.shape()[0]);
+         const auto grid_y = ndim > 1 ? static_cast<NSUInteger>(iter.shape()[1]) : 1;
+         const auto grid_z = ndim > 2 ? static_cast<NSUInteger>(iter.shape()[2]) : 1;
+@@ -537,7 +566,7 @@ static void flip_kernel_mps(TensorIterator& iter, const bool quantized) {
+         [compute_encoder dispatchThreads:MTLSizeMake(grid_x, grid_y, grid_z)
+                    threadsPerThreadgroup:MTLSizeMake(tg_x, tg_y, tg_z)];
+       } else {
+-        mtl_setArgs<2>(compute_encoder, sizes, output_strides, input_strides, ndim);
++        mtl_setArgs<2>(compute_encoder, sizes, output_strides, input_strides, ndim, input_base);
+         mtl_dispatch1DJob(compute_encoder, pipeline_state, iter.numel());
+       }
+       getMPSProfiler().endProfileKernel(pipeline_state, stream);

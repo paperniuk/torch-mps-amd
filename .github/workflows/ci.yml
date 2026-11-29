@@ -1,0 +1,47 @@
+name: CI
+
+# Lightweight checks only: GitHub-hosted runners have no AMD GPU, so building wheels and running
+# GPU tests stays local (scripts/build_torch.sh, scripts/run_upstream_tests.sh).
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  patches:
+    name: Patches apply on upstream tags
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./scripts/check_patches.sh
+
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: ruff
+        run: pipx run ruff==0.17.6 check --output-format github scripts kernels
+      - name: shellcheck
+        run: shellcheck -S error scripts/*.sh
+
+  index:
+    name: Wheel index
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: index matches releases.json and uploaded release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/check_index.py --online

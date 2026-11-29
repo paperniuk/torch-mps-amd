@@ -1,0 +1,200 @@
+--- a/aten/src/ATen/native/mps/operations/LinearAlgebra.mm
++++ b/aten/src/ATen/native/mps/operations/LinearAlgebra.mm
+@@ -25,11 +25,15 @@
+ #include <ATen/ops/_linalg_check_errors.h>
+ #include <ATen/ops/_linalg_eigh.h>
+ #include <ATen/ops/_linalg_solve_ex_native.h>
++#include <ATen/ops/addbmm.h>
+ #include <ATen/ops/addbmm_native.h>
++#include <ATen/ops/addmm.h>
+ #include <ATen/ops/addmm_native.h>
+ #include <ATen/ops/addr_native.h>
+ #include <ATen/ops/all.h>
++#include <ATen/ops/baddbmm.h>
+ #include <ATen/ops/baddbmm_native.h>
++#include <ATen/ops/bmm.h>
+ #include <ATen/ops/bmm_native.h>
+ #include <ATen/ops/eye.h>
+ #include <ATen/ops/eye_native.h>
+@@ -47,6 +51,7 @@
+ #include <ATen/ops/lu_unpack.h>
+ #include <ATen/ops/lu_unpack_native.h>
+ #include <ATen/ops/matmul.h>
++#include <ATen/ops/mm.h>
+ #include <ATen/ops/mm_native.h>
+ #include <ATen/ops/mul.h>
+ #include <ATen/ops/orgqr_native.h>
+@@ -1022,8 +1027,104 @@
+   Tensor tmp = empty_like(A, MemoryFormat::Contiguous);
+   linalg_solve_out_mps_impl(A, identity, true, check_errors, tmp, LU, pivots, info);
+   result.copy_(tmp);
++}
++
++// Discrete AMD GPUs (no Apple7 family): MPSGraph's float16/bfloat16 matrix products are slow and partly wrong.
++// float16 runs at 0.2-1.4 TFLOPS (0.3-0.6 when the second operand is transposed, as in every nn.Linear) and
++// returns garbage for some tiny products (M, N in 2..4, odd K); bfloat16 runs at 0.1-1.5 TFLOPS and returns
++// garbage for a large share of shapes with M >= 5 and N >= 4 (e.g. any odd N). float32 runs at 2.2-2.5
++// TFLOPS in any layout, so compute these products in float32 and round the result once, which is also more
++// accurate. Small, memory bound products that are correct natively stay native, since float32 reads twice the
++// bytes there (float16: an output dimension of 5-15; bfloat16: M <= 4 or N <= 3; both: M == 1 or N == 1). The float32 copies are made per chunk of output columns (bmm: of
++// batches) to bound the extra memory to about 128 MB. PYTORCH_MPS_AMD_HALF_GEMM=native turns this off.
++static bool amd_half_gemm_via_fp32(const Tensor& mat1, const Tensor& mat2) {
++  static const bool enabled = !at::mps::is_apple_family_or_newer(at::mps::AppleGPUFamily::APPLE_7_PLUS) &&
++      c10::utils::get_env("PYTORCH_MPS_AMD_HALF_GEMM").value_or("") != "native";
++  const auto dtype = mat1.scalar_type();
++  if (!enabled || (dtype != kHalf && dtype != kBFloat16)) {
++    return false;
++  }
++  const int64_t M = mat1.size(-2), N = mat2.size(-1);
++  if (M == 1 || N == 1) {
++    return false;
++  }
++  if (dtype == kBFloat16) {
++    return M >= 5 && N >= 4;
++  }
++  return std::min(M, N) >= 16 || (M <= 4 && N <= 4);
++}
++
++constexpr int64_t amd_half_gemm_chunk_bytes = 128 << 20;
++// Narrower column chunks cost up to 2x in per-call overhead.
++constexpr int64_t amd_half_gemm_min_cols = 2048;
++
++// MPS copies that transpose a large matrix are very slow on these GPUs (casting a transposed 4096x4096 float16
++// matrix takes ~50 ms, the same cast in memory order 0.8 ms), so cast operands in their memory order and
++// transpose the float32 result as a view (float32 matmuls are fast in any layout).
++static Tensor amd_to_float(const Tensor& t) {
++  if (!t.is_contiguous() && t.dim() >= 2) {
++    const auto tt = t.transpose(-2, -1);
++    if (tt.is_contiguous()) {
++      return tt.to(kFloat).transpose(-2, -1);
++    }
++  }
++  return t.to(kFloat);
+ }
+ 
++// output = beta * bias + alpha * mat1 @ mat2 (2-D); bias is undefined (plain mm) or expanded to output's shape.
++static void amd_half_mm_via_fp32(const Tensor& mat1,
++                                 const Tensor& mat2,
++                                 const Tensor& bias,
++                                 const Scalar& beta,
++                                 const Scalar& alpha,
++                                 Tensor& output) {
++  const int64_t M = mat1.size(0), K = mat1.size(1), N = mat2.size(1);
++  constexpr int64_t elem = sizeof(float);
++  // Row chunks re-read mat2, so they are only used when the output does not overwrite it.
++  const int64_t rows =
++      output.is_alias_of(mat2) ? M : std::max<int64_t>(256, 2 * amd_half_gemm_chunk_bytes / (K * elem));
++  for (int64_t m0 = 0; m0 < M; m0 += rows) {
++    const int64_t m1 = std::min(M, m0 + rows);
++    const auto a = amd_to_float(mat1.slice(0, m0, m1));
++    const int64_t cols =
++        std::max<int64_t>(amd_half_gemm_min_cols, amd_half_gemm_chunk_bytes / ((K + 2 * (m1 - m0)) * elem));
++    for (int64_t n0 = 0; n0 < N; n0 += cols) {
++      const int64_t n1 = std::min(N, n0 + cols);
++      const auto b = amd_to_float(mat2.slice(1, n0, n1));
++      auto out = output.slice(0, m0, m1).slice(1, n0, n1);
++      if (bias.defined()) {
++        out.copy_(at::addmm(amd_to_float(bias.slice(0, m0, m1).slice(1, n0, n1)), a, b, beta, alpha));
++      } else {
++        out.copy_(at::mm(a, b));
++      }
++    }
++  }
++}
++
++// result = beta * input + alpha * batch1 @ batch2 (3-D); input is undefined (plain bmm) or broadcastable to result.
++static void amd_half_bmm_via_fp32(const Tensor& batch1,
++                                  const Tensor& batch2,
++                                  const Tensor& input,
++                                  const Scalar& beta,
++                                  const Scalar& alpha,
++                                  Tensor& result) {
++  const int64_t B = batch1.size(0), M = batch1.size(1), K = batch1.size(2), N = batch2.size(2);
++  const int64_t per_batch = (M * K + K * N + 2 * M * N) * static_cast<int64_t>(sizeof(float));
++  const int64_t step = std::max<int64_t>(1, amd_half_gemm_chunk_bytes / per_batch);
++  const auto bias = input.defined() ? input.expand(result.sizes()) : input;
++  for (int64_t b0 = 0; b0 < B; b0 += step) {
++    const int64_t b1 = std::min(B, b0 + step);
++    const auto a = amd_to_float(batch1.slice(0, b0, b1));
++    const auto b = amd_to_float(batch2.slice(0, b0, b1));
++    auto out = result.slice(0, b0, b1);
++    if (bias.defined()) {
++      out.copy_(at::baddbmm(amd_to_float(bias.slice(0, b0, b1)), a, b, beta, alpha));
++    } else {
++      out.copy_(at::bmm(a, b));
++    }
++  }
++}
++
+ static Tensor& mm_out_mps_impl(const Tensor& self, const Tensor& other, Tensor& output) {
+   using namespace mps;
+   static const bool is_macOS_15_0_or_newer = is_macos_at_least(MacOSVersion::MACOS_15_0);
+@@ -1047,6 +1148,11 @@
+     return output.zero_();
+   }
+ 
++  if (amd_half_gemm_via_fp32(self, other)) {
++    amd_half_mm_via_fp32(self, other, Tensor(), 1, 1, output);
++    return output;
++  }
++
+   // Rank-1 (M==1 xor N==1): route mm/mv to the metal GEMV kernels.
+   if (try_mps_gemv(self, other, output, std::nullopt, 1, 0, GemmEpilogue::None)) {
+     return output;
+@@ -1149,6 +1255,15 @@
+   // Use Metal kernels for integer and complex types
+   if (c10::isIntegralType(batch1.scalar_type(), true) || c10::isComplexType(batch1.scalar_type())) {
+     return do_metal_addbmm_or_baddbmm(input, batch1, batch2, alpha, beta, result, opType == BADDBMM_OP_TYPE);
++  }
++
++  if (amd_half_gemm_via_fp32(batch1, batch2)) {
++    if (opType == BADDBMM_OP_TYPE) {
++      amd_half_bmm_via_fp32(batch1, batch2, input, beta, alpha, result);
++    } else {
++      result.copy_(at::addbmm(amd_to_float(input), amd_to_float(batch1), amd_to_float(batch2), beta, alpha));
++    }
++    return result;
+   }
+ 
+   MPSStream* stream = getCurrentMPSStream();
+@@ -1266,6 +1381,11 @@
+       output.copy_(*bias_);
+       output.mul_(beta);
+     }
++    return output;
++  }
++
++  if (amd_half_gemm_via_fp32(self, other)) {
++    amd_half_mm_via_fp32(self, other, *bias_, beta, alpha, output);
+     return output;
+   }
+ 
+@@ -1493,6 +1613,11 @@
+ 
+   if (c10::isIntegralType(batch1.scalar_type(), true)) {
+     return do_metal_bmm(batch1, batch2, result);
++  }
++
++  if (amd_half_gemm_via_fp32(batch1, batch2)) {
++    amd_half_bmm_via_fp32(batch1, batch2, Tensor(), 1, 1, result);
++    return result;
+   }
+ 
+   // MPSGraph mis-writes a non-contiguous output before macOS 26, and still does on
+--- a/aten/src/ATen/native/mps/operations/Linear.mm
++++ b/aten/src/ATen/native/mps/operations/Linear.mm
+@@ -154,7 +154,13 @@
+ 
+   // See pytorch/pytorch#177116. Delegating to addmm/mm reaches the metal kernels, which
+   // take the weight's real strides, so the transposed (column-major) operand costs nothing.
+-  if (!is_complex && needs_mm_overflow_fallback(input.numel() / input.size(-1), input.size(-1), weight.size(0))) {
++  // Discrete AMD GPUs (no Apple7 family): MPSNDArrayMatrixMultiplication takes 8-17 ms for a 1-4 row
++  // 4096x4096 linear in any dtype (addmm: 0.3-0.9 ms), and its float16/bfloat16 paths are 3-8x slower
++  // than float32; addmm/mm handle both. Larger float32 linears stay on MPSNDArrayMatrixMultiplication.
++  static const bool is_apple7_plus = at::mps::is_apple_family_or_newer(at::mps::AppleGPUFamily::APPLE_7_PLUS);
++  const bool amd_delegate = !is_apple7_plus &&
++      (input.numel() <= 4 * input.size(-1) || input.scalar_type() != kFloat);
++  if (!is_complex && (amd_delegate || needs_mm_overflow_fallback(input.numel() / input.size(-1), input.size(-1), weight.size(0)))) {
+     const auto input_2d = input.dim() != 2 ? input.reshape({-1, input.size(-1)}) : input;
+     // addmm fuses the bias and routes rank-1 shapes to the GEMV kernels. A multi-dim bias
+     // cannot broadcast against the 2D result, so it is added after the reshape instead.

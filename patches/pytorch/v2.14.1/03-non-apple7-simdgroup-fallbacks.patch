@@ -1,0 +1,439 @@
+diff --git a/aten/src/ATen/native/mps/kernels/LinearAlgebra.metal b/aten/src/ATen/native/mps/kernels/LinearAlgebra.metal
+index 381b7381..b375b9d4 100644
+--- a/aten/src/ATen/native/mps/kernels/LinearAlgebra.metal
++++ b/aten/src/ATen/native/mps/kernels/LinearAlgebra.metal
+@@ -654,26 +654,10 @@ kernel void applySYRK(
+     return;
+   }
+ 
+-  // Check if dimensions are multiples of 8
+-  // so we can use simdoup matrices
+-  const bool use_simdgroup = !c10::metal::is_complex_v<T> &&
+-      (actSize_j % 8 == 0) && (actSize_h % 8 == 0) && (actSize_k % 8 == 0);
+-
+-  if (use_simdgroup) {
+-    syrk_simdgroup_tile<upper>(
+-        A,
+-        batch_offset,
+-        N,
+-        NB,
+-        k,
+-        row0,
+-        col0,
+-        actSize_h,
+-        actSize_j,
+-        actSize_k,
+-        j == h,
+-        warp_id,
+-        simdGroupsPerThreadgroup);
++  // Use portable scalar path (simdgroup_matrix fails on AMD Metal SC compiler).
++  (void)warp_id;
++  (void)simdGroupsPerThreadgroup;
++  if (false) {
+   } else {
+     // Fallback for non-multiple-of-8 dimensions
+     threadgroup T sum_accumulator[32 * 32];
+@@ -1676,7 +1660,9 @@ kernel void luStreamPivot(
+         info[tgid.x] = int(d0 + j + 1);
+       }
+     }
+-    simdgroup_barrier(mem_flags::mem_threadgroup);
++  }
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  if (warp_id == 0) {
+     const uint p = sPiv[0];
+     if (lane < nb) {
+       device float* rj = Ab + ulong(d0 + j) * N + d0 + lane;
+@@ -1722,9 +1708,9 @@ kernel void laswpGatherLU(
+   threadgroup uint counts[1];
+   threadgroup float stage[64][64];
+ 
++  const uint myp = (warp_id == 0 && lane < nb) ? uint(pvt[lane]) - 1 : 0xffffffffu;
+   if (warp_id == 0) {
+     // pivots are stored 1-based (LAPACK convention)
+-    const uint myp = (lane < nb) ? uint(pvt[lane]) - 1 : 0xffffffffu;
+     const bool outb = (lane < nb) && (myp >= d0 + nb);
+     // dedup out-of-band pivot rows; first occurrence keeps
+     bool keep = outb;
+@@ -1747,7 +1733,9 @@ kernel void laswpGatherLU(
+     }
+     src[lane] = lane;
+     src[lane + 32] = lane + 32;
+-    simdgroup_barrier(mem_flags::mem_threadgroup);
++  }
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  if (warp_id == 0) {
+     // simulate the swap sequence on slot indices; extras located by ballot
+     const uint exRow =
+         (nb + lane < counts[0]) ? rowIds[nb + lane] : 0xffffffffu;
+@@ -1947,6 +1935,50 @@ kernel void transposeInPlaceLU(
+   }
+ }
+ 
++// Threadgroup-tiled scalar Schur update C -= A*B for GPUs without simdgroup_matrix (e.g. AMD Metal 3).
++kernel void gemmTiledLU_float(
++    device float* A [[buffer(0)]],
++    constant uint2& dims [[buffer(3)]],
++    constant uint4& params [[buffer(4)]],
++    constant uint4& w [[buffer(5)]],
++    uint3 tid3 [[thread_position_in_threadgroup]],
++    uint3 tgid [[threadgroup_position_in_grid]]) {
++  const uint M = dims.x;
++  const uint N = dims.y;
++  const uint rs = params.x;
++  const uint re = params.y;
++  const uint cs = params.z;
++  const uint ce = params.w;
++  const uint kc = w.x;
++  const uint kw = w.y;
++
++  device float* Ab = A + ulong(tgid.z) * M * N;
++  const uint i = rs + tgid.y * 16 + tid3.y;
++  const uint jc = cs + tgid.x * 16 + tid3.x;
++
++  threadgroup float Atile[16][16];
++  threadgroup float Btile[16][16];
++
++  float sum = 0.0f;
++  const uint numTiles = (kw + 15) / 16;
++  for (uint t = 0; t < numTiles; ++t) {
++    const uint kA = kc + t * 16 + tid3.x;
++    const uint kB = kc + t * 16 + tid3.y;
++    Atile[tid3.y][tid3.x] =
++        (i < re && kA < kc + kw) ? Ab[ulong(i) * N + kA] : 0.0f;
++    Btile[tid3.y][tid3.x] =
++        (kB < kc + kw && jc < ce) ? Ab[ulong(kB) * N + jc] : 0.0f;
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    for (uint kk = 0; kk < 16; ++kk) {
++      sum = fma(Atile[tid3.y][kk], Btile[kk][tid3.x], sum);
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++  }
++  if (i < re && jc < ce) {
++    Ab[ulong(i) * N + jc] -= sum;
++  }
++}
++
+ // Schur-complement trailing update C -= A*B (sgemm) via simdgroup matmul;
+ // fallback used when matmul2d is unavailable (cf. gemmLU).
+ kernel void gemmSimdLU(
+diff --git a/aten/src/ATen/native/mps/operations/Attention.mm b/aten/src/ATen/native/mps/operations/Attention.mm
+index eff0c357..87a2d99c 100644
+--- a/aten/src/ATen/native/mps/operations/Attention.mm
++++ b/aten/src/ATen/native/mps/operations/Attention.mm
+@@ -833,7 +833,8 @@ std::tuple<Tensor, Tensor> _scaled_dot_product_attention_math_mps(const Tensor&
+   // regress the existing decode-style tests.
+   bool prefill_q_long_enough = query_seq_len > 8;
+   bool supports_prefill = !prefill_attention_disabled && !supports_fast_sdpa && prefill_supported_dtype &&
+-      prefill_mask_compatible && prefill_head_dim_supported && prefill_q_long_enough && (k_.size(2) > 0);
++      prefill_mask_compatible && prefill_head_dim_supported && prefill_q_long_enough && (k_.size(2) > 0) &&
++      is_apple_family_or_newer(AppleGPUFamily::APPLE_7_PLUS);
+ 
+   bool supports_mpp = !prefill_attention_disabled &&
+       can_use_mpp_prefill(q_, mask_, query_head_dim, value_head_dim, query_seq_len, k_.size(2), supports_fast_sdpa);
+diff --git a/aten/src/ATen/native/mps/operations/Convolution.mm b/aten/src/ATen/native/mps/operations/Convolution.mm
+index b830d9e0..1a65c454 100644
+--- a/aten/src/ATen/native/mps/operations/Convolution.mm
++++ b/aten/src/ATen/native/mps/operations/Convolution.mm
+@@ -551,6 +551,86 @@ static Tensor mps_convolution_2d_large_kernel(const Tensor& input_t,
+   return output;
+ }
+ 
++static Tensor _mps_convolution_impl(const Tensor& input_t,
++                                    const Tensor& weight_t,
++                                    const std::optional<Tensor>& bias_opt,
++                                    IntArrayRef padding,
++                                    IntArrayRef stride,
++                                    IntArrayRef dilation,
++                                    int64_t groups,
++                                    std::optional<IntArrayRef> input_shape);
++
++// Fallback 3D convolution via 2D MPSGraph convolutions for GPUs without simdgroup_matrix (e.g. AMD Metal 3).
++static void conv3d_via_conv2d(const Tensor& input_t,
++                              const Tensor& weight_t,
++                              const std::optional<Tensor>& bias_opt,
++                              IntArrayRef padding,
++                              IntArrayRef stride,
++                              IntArrayRef dilation,
++                              int64_t groups,
++                              const Tensor& output_t) {
++  const bool bias_defined = bias_opt && bias_opt->defined();
++  const int64_t N = input_t.size(0);
++  const int64_t C_in = input_t.size(1);
++  const int64_t D_in = input_t.size(2);
++  const int64_t H_in = input_t.size(3);
++  const int64_t W_in = input_t.size(4);
++  const int64_t C_out = output_t.size(1);
++  const int64_t D_out = output_t.size(2);
++  const int64_t H_out = output_t.size(3);
++  const int64_t W_out = output_t.size(4);
++  const int64_t kD = weight_t.size(2);
++  const int64_t padD = padding[0];
++  const int64_t sD = stride[0];
++  const int64_t dD = dilation[0];
++
++  if (C_in == 0) {
++    if (bias_defined) {
++      output_t.copy_(bias_opt->to(output_t.scalar_type()).reshape({1, C_out, 1, 1, 1}).expand_as(output_t));
++    } else {
++      output_t.zero_();
++    }
++    return;
++  }
++
++  output_t.zero_();
++  const std::array<int64_t, 2> pad2d = {padding[1], padding[2]};
++  const std::array<int64_t, 2> stride2d = {stride[1], stride[2]};
++  const std::array<int64_t, 2> dil2d = {dilation[1], dilation[2]};
++
++  for (int64_t kd = 0; kd < kD; ++kd) {
++    const Tensor w2d = weight_t.select(2, kd).contiguous();
++    const int64_t offset = kd * dD - padD;
++    if (sD == 1) {
++      const int64_t od_start = std::max<int64_t>(0, -offset);
++      const int64_t od_end = std::min<int64_t>(D_out, D_in - offset);
++      if (od_start < od_end) {
++        const int64_t count = od_end - od_start;
++        const int64_t id_start = od_start + offset;
++        Tensor in2d = input_t.narrow(2, id_start, count)
++                          .permute({0, 2, 1, 3, 4})
++                          .contiguous()
++                          .reshape({N * count, C_in, H_in, W_in});
++        Tensor out2d = _mps_convolution_impl(in2d, w2d, std::nullopt, pad2d, stride2d, dil2d, groups, std::nullopt);
++        Tensor out5d = out2d.reshape({N, count, C_out, H_out, W_out}).permute({0, 2, 1, 3, 4});
++        output_t.narrow(2, od_start, count).add_(out5d);
++      }
++    } else {
++      for (int64_t od = 0; od < D_out; ++od) {
++        const int64_t id = od * sD + offset;
++        if (id >= 0 && id < D_in) {
++          Tensor in2d = input_t.select(2, id).contiguous();
++          Tensor out2d = _mps_convolution_impl(in2d, w2d, std::nullopt, pad2d, stride2d, dil2d, groups, std::nullopt);
++          output_t.select(2, od).add_(out2d);
++        }
++      }
++    }
++  }
++  if (bias_defined) {
++    output_t.add_(bias_opt->to(output_t.scalar_type()).reshape({1, C_out, 1, 1, 1}));
++  }
++}
++
+ static Tensor _mps_convolution_impl(const Tensor& input_t,
+                                     const Tensor& weight_t,
+                                     const std::optional<Tensor>& bias_opt,
+@@ -622,6 +702,8 @@ static Tensor _mps_convolution_impl(const Tensor& input_t,
+       conv3d_pointwise_matmul(input_t, weight_t, bias_opt, output_t);
+     } else if (conv3d_prefer_im2col(input_t, weight_t, stride, padding, dilation, groups, output_t)) {
+       conv3d_im2col_matmul(input_t, weight_t, bias_opt, stride, padding, output_t);
++    } else if (!at::mps::is_apple_family_or_newer(at::mps::AppleGPUFamily::APPLE_7_PLUS)) {
++      conv3d_via_conv2d(input_t, weight_t, bias_opt, padding, stride, dilation, groups, output_t);
+     } else {
+       conv3d_metal_forward(input_t, weight_t, bias_opt, padding, stride, dilation, groups, output_t);
+     }
+diff --git a/aten/src/ATen/native/mps/operations/LinearAlgebra.mm b/aten/src/ATen/native/mps/operations/LinearAlgebra.mm
+index 2d274944..25fc6f37 100644
+--- a/aten/src/ATen/native/mps/operations/LinearAlgebra.mm
++++ b/aten/src/ATen/native/mps/operations/LinearAlgebra.mm
+@@ -618,9 +618,11 @@ static void lu_factor_panel_encode(const Tensor& LU,
+                                                   factorW16PSO.maxTotalThreadsPerThreadgroup,
+                                                   factorW8PSO.maxTotalThreadsPerThreadgroup}));
+   maxG = std::max(32u, maxG / 32 * 32);
++  const bool useTiled = !useMpp && !is_apple_family_or_newer(AppleGPUFamily::APPLE_7_PLUS);
+   auto gemmBigPSO = useMpp ? lib.getPipelineStateForFunc("gemmLU_64_64_4") : nil;
+   auto gemmSmallPSO = useMpp ? lib.getPipelineStateForFunc("gemmLU_32_64_2") : nil;
+-  auto gemmSimdPSO = useMpp ? nil : lib.getPipelineStateForFunc("gemmSimdLU");
++  auto gemmSimdPSO = (!useMpp && !useTiled) ? lib.getPipelineStateForFunc("gemmSimdLU") : nil;
++  auto gemmTiledPSO = useTiled ? lib.getPipelineStateForFunc("gemmTiledLU_float") : nil;
+   auto transposePSO = transposeResult ? lib.getPipelineStateForFunc("transposeInPlaceLU") : nil;
+ 
+   const auto uM = static_cast<uint32_t>(M);
+@@ -683,6 +685,12 @@ static void lu_factor_panel_encode(const Tensor& LU,
+         setP5(kc, kw, 0, 0);
+         const uint32_t Tm = re - rs;
+         const uint32_t Tn = ce - cs;
++        if (useTiled) {
++          [enc setComputePipelineState:gemmTiledPSO];
++          [enc dispatchThreadgroups:MTLSizeMake((Tn + 15) / 16, (Tm + 15) / 16, uB)
++              threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
++          return;
++        }
+         if (!useMpp) {
+           [enc setComputePipelineState:gemmSimdPSO];
+           [enc dispatchThreadgroups:MTLSizeMake((Tn + 63) / 64, (Tm + 31) / 32, uB)
+@@ -861,9 +869,11 @@ static void lu_solve_encode(const Tensor& W, const Tensor& pivots, int64_t n, in
+   auto pivotPSO = lib.getPipelineStateForFunc("luApplyPivotsRHS");
+   auto fwdPSO = lib.getPipelineStateForFunc(adjoint ? "trsmDiagSolveLU_lower_nonunit" : "trsmDiagSolveLU_lower_unit");
+   auto backPSO = lib.getPipelineStateForFunc(adjoint ? "trsmDiagSolveLU_upper_unit" : "trsmDiagSolveLU_upper_nonunit");
++  const bool useTiled = !useMpp && !is_apple_family_or_newer(AppleGPUFamily::APPLE_7_PLUS);
+   auto gemmBigPSO = useMpp ? lib.getPipelineStateForFunc("gemmLU_64_64_4") : nil;
+   auto gemmSmallPSO = useMpp ? lib.getPipelineStateForFunc("gemmLU_32_64_2") : nil;
+-  auto gemmSimdPSO = useMpp ? nil : lib.getPipelineStateForFunc("gemmSimdLU");
++  auto gemmSimdPSO = (!useMpp && !useTiled) ? lib.getPipelineStateForFunc("gemmSimdLU") : nil;
++  auto gemmTiledPSO = useTiled ? lib.getPipelineStateForFunc("gemmTiledLU_float") : nil;
+ 
+   @autoreleasepool {
+     dispatch_sync_with_rethrow(stream->queue(), ^() {
+@@ -896,6 +906,12 @@ static void lu_solve_encode(const Tensor& W, const Tensor& pivots, int64_t n, in
+         const auto Tm = re - rs;
+         setP4(rs, re, un, N);
+         setP5(kc, kw, 0, 0);
++        if (useTiled) {
++          [enc setComputePipelineState:gemmTiledPSO];
++          [enc dispatchThreadgroups:MTLSizeMake(at::ceil_div(uk, 16u), at::ceil_div(Tm, 16u), uB)
++              threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
++          return;
++        }
+         if (!useMpp) {
+           [enc setComputePipelineState:gemmSimdPSO];
+           [enc dispatchThreadgroups:MTLSizeMake(at::ceil_div(uk, 64u), at::ceil_div(Tm, 32u), uB)
+@@ -1771,7 +1787,7 @@ static void cholesky_stub_impl(const Tensor& out, const Tensor& info, bool upper
+         [computeEncoder setComputePipelineState:factorDiagonalPSO];
+         mtl_setBytes(computeEncoder, k, 4);
+         MTLSize gridSize = MTLSizeMake(B, 1, 1);
+-        [computeEncoder dispatchThreadgroups:gridSize threadsPerThreadgroup:threadGroupSize];
++        [computeEncoder dispatchThreadgroups:gridSize threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+ 
+         // process all remaining blocks in this row/column in parallel
+         if (k < numBlocks - 1) {
+diff --git a/aten/src/ATen/native/mps/operations/Quantized.mm b/aten/src/ATen/native/mps/operations/Quantized.mm
+index 59451289..c0cdb6e5 100644
+--- a/aten/src/ATen/native/mps/operations/Quantized.mm
++++ b/aten/src/ATen/native/mps/operations/Quantized.mm
+@@ -143,74 +143,74 @@ Tensor _weight_int8pack_mm_mps(const Tensor& A, const Tensor& B, const Tensor& s
+ 
+   auto C = at::empty({M, N}, A.options());
+   TORCH_CHECK(N % 32 == 0 && K % 32 == 0);
+-#if 1
+-  MPSStream* mpsStream = getCurrentMPSStream();
+-  c10::metal::vec3<uint32_t> sizes = {static_cast<uint32_t>(M), static_cast<uint32_t>(K), static_cast<uint32_t>(N)};
+-  dispatch_sync_with_rethrow(mpsStream->queue(), ^() {
+-    @autoreleasepool {
++  if (at::mps::is_apple_family_or_newer(at::mps::AppleGPUFamily::APPLE_7_PLUS)) {
++    MPSStream* mpsStream = getCurrentMPSStream();
++    c10::metal::vec3<uint32_t> sizes = {static_cast<uint32_t>(M), static_cast<uint32_t>(K), static_cast<uint32_t>(N)};
++    dispatch_sync_with_rethrow(mpsStream->queue(), ^() {
++      @autoreleasepool {
+ #if _CAPTURE_KERNEL
+-      if (getMPSProfiler().isCaptureEnabled()) {
+-        getMPSProfiler().startCapture(fmt::format("int8pack_mm_{}x{}x{}", M, N, K), mpsStream);
+-      }
++        if (getMPSProfiler().isCaptureEnabled()) {
++          getMPSProfiler().startCapture(fmt::format("int8pack_mm_{}x{}x{}", M, N, K), mpsStream);
++        }
+ #endif
+-      id<MTLComputeCommandEncoder> computeEncoder = mpsStream->commandEncoder();
+-      std::string kernel;
+-      // heuristic, to use mv kernel for mm with small M. M = 10 is the performance tipping point.
+-      if (M < 12) {
+-        kernel = fmt::format("int8pack_mv_{}", scalarToMetalTypeString(A));
+-      } else {
+-        kernel = fmt::format("large_m_int8pack_mm_{}", scalarToMetalTypeString(A));
+-      }
+-      id<MTLComputePipelineState> quantizedPSO = lib.getPipelineStateForFunc(kernel);
+-      [computeEncoder setComputePipelineState:quantizedPSO];
+-      mtl_setArgs(computeEncoder, A, B, scales, C, sizes);
+-      if (M < 12) {
+-        [computeEncoder setThreadgroupMemoryLength:32 atIndex:0];
+-        [computeEncoder dispatchThreadgroups:MTLSizeMake((N + 7) / 8, M, 1)
+-                       threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+-      } else {
+-        [computeEncoder setThreadgroupMemoryLength:12288 atIndex:0];
+-        [computeEncoder dispatchThreadgroups:MTLSizeMake((M + 31) / 32, (N + 63) / 64, 1)
+-                       threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+-      }
++        id<MTLComputeCommandEncoder> computeEncoder = mpsStream->commandEncoder();
++        std::string kernel;
++        // heuristic, to use mv kernel for mm with small M. M = 10 is the performance tipping point.
++        if (M < 12) {
++          kernel = fmt::format("int8pack_mv_{}", scalarToMetalTypeString(A));
++        } else {
++          kernel = fmt::format("large_m_int8pack_mm_{}", scalarToMetalTypeString(A));
++        }
++        id<MTLComputePipelineState> quantizedPSO = lib.getPipelineStateForFunc(kernel);
++        [computeEncoder setComputePipelineState:quantizedPSO];
++        mtl_setArgs(computeEncoder, A, B, scales, C, sizes);
++        if (M < 12) {
++          [computeEncoder setThreadgroupMemoryLength:32 atIndex:0];
++          [computeEncoder dispatchThreadgroups:MTLSizeMake((N + 7) / 8, M, 1)
++                         threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
++        } else {
++          [computeEncoder setThreadgroupMemoryLength:12288 atIndex:0];
++          [computeEncoder dispatchThreadgroups:MTLSizeMake((M + 31) / 32, (N + 63) / 64, 1)
++                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
++        }
+ #if _CAPTURE_KERNEL
+-      if (getMPSProfiler().isCapturing()) {
+-        getMPSProfiler().stopCapture(mpsStream);
+-      }
++        if (getMPSProfiler().isCapturing()) {
++          getMPSProfiler().stopCapture(mpsStream);
++        }
+ #endif
+-    }
+-  });
+-#else
+-  struct CachedGraph : public MPSCachedGraph {
+-    CachedGraph(MPSGraph* graph) : MPSCachedGraph(graph) {}
+-    MPSGraphTensor *ATensor = nil, *BTensor = nil, *scalesTensor = nil;
+-    MPSGraphTensor* outputTensor = nil;
+-  };
+-  @autoreleasepool {
+-    std::string key = __func__ + getTensorsStringKey({A, B, scales});
+-    auto cachedGraph = LookUpOrCreateCachedGraph<CachedGraph>(key, [&](auto mpsGraph, auto newCachedGraph) {
+-      newCachedGraph->ATensor = mpsGraphRankedPlaceHolder(mpsGraph, A);
+-      newCachedGraph->BTensor = mpsGraphRankedPlaceHolder(mpsGraph, B);
+-      newCachedGraph->scalesTensor = mpsGraphRankedPlaceHolder(mpsGraph, scales);
+-      auto castB = castMPSTensor(mpsGraph, newCachedGraph->BTensor, getMPSScalarType(A));
+-      auto transposedB = [mpsGraph transposeTensor:castB dimension:-1 withDimension:-2 name:nil];
+-      auto mmTensor = [mpsGraph matrixMultiplicationWithPrimaryTensor:newCachedGraph->ATensor
+-                                                      secondaryTensor:transposedB
+-                                                                 name:nil];
+-      newCachedGraph->outputTensor = [mpsGraph multiplicationWithPrimaryTensor:mmTensor
+-                                                               secondaryTensor:newCachedGraph->scalesTensor
+-                                                                          name:nil];
++      }
+     });
+-    auto APlaceholder = Placeholder(cachedGraph->ATensor, A);
+-    auto BPlaceholder = Placeholder(cachedGraph->BTensor, B);
+-    auto scalesPlaceholder = Placeholder(cachedGraph->scalesTensor, scales);
+-    auto outputPlaceholder = Placeholder(cachedGraph->outputTensor, C);
+-    runMPSGraph(getCurrentMPSStream(),
+-                cachedGraph->graph(),
+-                dictionaryFromPlaceholders(APlaceholder, BPlaceholder, scalesPlaceholder),
+-                outputPlaceholder);
++  } else {
++    struct CachedGraph : public MPSCachedGraph {
++      CachedGraph(MPSGraph* graph) : MPSCachedGraph(graph) {}
++      MPSGraphTensor *ATensor = nil, *BTensor = nil, *scalesTensor = nil;
++      MPSGraphTensor* outputTensor = nil;
++    };
++    @autoreleasepool {
++      std::string key = __func__ + getTensorsStringKey({A, B, scales});
++      auto cachedGraph = LookUpOrCreateCachedGraph<CachedGraph>(key, [&](auto mpsGraph, auto newCachedGraph) {
++        newCachedGraph->ATensor = mpsGraphRankedPlaceHolder(mpsGraph, A);
++        newCachedGraph->BTensor = mpsGraphRankedPlaceHolder(mpsGraph, B);
++        newCachedGraph->scalesTensor = mpsGraphRankedPlaceHolder(mpsGraph, scales);
++        auto castB = castMPSTensor(mpsGraph, newCachedGraph->BTensor, getMPSScalarType(A));
++        auto transposedB = [mpsGraph transposeTensor:castB dimension:-1 withDimension:-2 name:nil];
++        auto mmTensor = [mpsGraph matrixMultiplicationWithPrimaryTensor:newCachedGraph->ATensor
++                                                        secondaryTensor:transposedB
++                                                                   name:nil];
++        newCachedGraph->outputTensor = [mpsGraph multiplicationWithPrimaryTensor:mmTensor
++                                                                 secondaryTensor:newCachedGraph->scalesTensor
++                                                                            name:nil];
++      });
++      auto APlaceholder = Placeholder(cachedGraph->ATensor, A);
++      auto BPlaceholder = Placeholder(cachedGraph->BTensor, B);
++      auto scalesPlaceholder = Placeholder(cachedGraph->scalesTensor, scales);
++      auto outputPlaceholder = Placeholder(cachedGraph->outputTensor, C);
++      runMPSGraph(getCurrentMPSStream(),
++                  cachedGraph->graph(),
++                  dictionaryFromPlaceholders(APlaceholder, BPlaceholder, scalesPlaceholder),
++                  outputPlaceholder);
++    }
+   }
+-#endif
+ 
+   return C;
+ }

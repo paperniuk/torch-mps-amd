@@ -1,0 +1,216 @@
+diff --git a/aten/src/ATen/native/mps/kernels/LinearAlgebra.metal b/aten/src/ATen/native/mps/kernels/LinearAlgebra.metal
+index ad68c954..4deb7407 100644
+--- a/aten/src/ATen/native/mps/kernels/LinearAlgebra.metal
++++ b/aten/src/ATen/native/mps/kernels/LinearAlgebra.metal
+@@ -564,66 +564,10 @@ kernel void applySYRK(
+     return;
+   }
+ 
+-  // Check if dimensions are multiples of 8
+-  // so we can use simdoup matrices
+-  bool use_simdgroup =
+-      (actSize_j % 8 == 0) && (actSize_h % 8 == 0) && (actSize_k % 8 == 0);
+-
+-  if (use_simdgroup) {
+-    simdgroup_matrix<float, 8, 8> negative_identity =
+-        simdgroup_matrix<float, 8, 8>(-1.0);
+-    simdgroup_matrix<float, 8, 8> Prod;
+-    simdgroup_matrix<float, 8, 8> Afrag;
+-    simdgroup_matrix<float, 8, 8> Bfrag;
+-
+-    uint numSbX = actSize_h / 8; // How many 8-wide blocks
+-    uint numSbY = actSize_j / 8; // How many 8-tall blocks
+-    uint totalSubBlocks = numSbX * numSbY;
+-
+-    for (uint sb = warp_id; sb < totalSubBlocks;
+-         sb += simdGroupsPerThreadgroup) {
+-      uint sb_y = (sb / numSbX) * 8;
+-      uint sb_x = (sb % numSbX) * 8;
+-
+-      // Skip elements that are below diagonal if j == h
+-      if (j == h && sb_y < sb_x) {
+-        continue;
+-      }
+-
+-      // Same logic to load/store Cfrag, Afrag, Bfrag...
+-      simdgroup_matrix<float, 8, 8> Cfrag;
+-      simdgroup_load(
+-          Cfrag,
+-          &get_ref<upper>(A + batch_offset, row0 + sb_y, col0 + sb_x, N),
+-          N,
+-          0,
+-          !upper);
+-
+-      for (uint kk = 0; kk < actSize_k; kk += 8) {
+-        simdgroup_load(
+-            Afrag,
+-            &get_ref<upper>(A + batch_offset, row0 + sb_y, k * NB + kk, N),
+-            N,
+-            0,
+-            !upper);
+-        simdgroup_load(
+-            Bfrag,
+-            &get_ref<upper>(A + batch_offset, col0 + sb_x, k * NB + kk, N),
+-            N,
+-            /* matrix_origin = */ 0,
+-            /* transpose = */ upper);
+-
+-        simdgroup_multiply(Prod, Afrag, Bfrag);
+-        simdgroup_multiply_accumulate(Cfrag, Prod, negative_identity, Cfrag);
+-      }
+-
+-      simdgroup_store(
+-          Cfrag,
+-          &get_ref<upper>(A + batch_offset, row0 + sb_y, col0 + sb_x, N),
+-          N,
+-          0,
+-          !upper);
+-    }
++  // Use portable scalar path (simdgroup_matrix fails on AMD Metal SC compiler).
++  (void)warp_id;
++  (void)simdGroupsPerThreadgroup;
++  if (false) {
+   } else {
+     // Fallback for non-multiple-of-8 dimensions
+     threadgroup float sum_accumulator[32 * 32];
+diff --git a/aten/src/ATen/native/mps/operations/Quantized.mm b/aten/src/ATen/native/mps/operations/Quantized.mm
+index 185ae2a6..abd6ee08 100644
+--- a/aten/src/ATen/native/mps/operations/Quantized.mm
++++ b/aten/src/ATen/native/mps/operations/Quantized.mm
+@@ -143,74 +143,74 @@ Tensor _weight_int8pack_mm_mps(const Tensor& A, const Tensor& B, const Tensor& s
+ 
+   auto C = at::empty({M, N}, A.options());
+   TORCH_CHECK(N % 32 == 0 && K % 32 == 0);
+-#if 1
+-  MPSStream* mpsStream = getCurrentMPSStream();
+-  std::array<uint32_t, 4> sizes = {static_cast<uint32_t>(M), static_cast<uint32_t>(K), static_cast<uint32_t>(N), 0};
+-  dispatch_sync_with_rethrow(mpsStream->queue(), ^() {
+-    @autoreleasepool {
++  if ([at::mps::MPSDevice::getInstance()->device() supportsFamily:MTLGPUFamilyApple7]) {
++    MPSStream* mpsStream = getCurrentMPSStream();
++    std::array<uint32_t, 4> sizes = {static_cast<uint32_t>(M), static_cast<uint32_t>(K), static_cast<uint32_t>(N), 0};
++    dispatch_sync_with_rethrow(mpsStream->queue(), ^() {
++      @autoreleasepool {
+ #if _CAPTURE_KERNEL
+-      if (getMPSProfiler().isCaptureEnabled()) {
+-        getMPSProfiler().startCapture(fmt::format("int8pack_mm_{}x{}x{}", M, N, K), mpsStream);
+-      }
++        if (getMPSProfiler().isCaptureEnabled()) {
++          getMPSProfiler().startCapture(fmt::format("int8pack_mm_{}x{}x{}", M, N, K), mpsStream);
++        }
+ #endif
+-      id<MTLComputeCommandEncoder> computeEncoder = mpsStream->commandEncoder();
+-      std::string kernel;
+-      // heuristic, to use mv kernel for mm with small M. M = 10 is the performance tipping point.
+-      if (M < 12) {
+-        kernel = fmt::format("int8pack_mv_{}", scalarToMetalTypeString(A));
+-      } else {
+-        kernel = fmt::format("large_m_int8pack_mm_{}", scalarToMetalTypeString(A));
+-      }
+-      id<MTLComputePipelineState> quantizedPSO = lib.getPipelineStateForFunc(kernel);
+-      [computeEncoder setComputePipelineState:quantizedPSO];
+-      mtl_setArgs(computeEncoder, A, B, scales, C, sizes);
+-      if (M < 12) {
+-        [computeEncoder setThreadgroupMemoryLength:32 atIndex:0];
+-        [computeEncoder dispatchThreadgroups:MTLSizeMake((N + 7) / 8, M, 1)
+-                       threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+-      } else {
+-        [computeEncoder setThreadgroupMemoryLength:12288 atIndex:0];
+-        [computeEncoder dispatchThreadgroups:MTLSizeMake((M + 31) / 32, (N + 63) / 64, 1)
+-                       threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+-      }
++        id<MTLComputeCommandEncoder> computeEncoder = mpsStream->commandEncoder();
++        std::string kernel;
++        // heuristic, to use mv kernel for mm with small M. M = 10 is the performance tipping point.
++        if (M < 12) {
++          kernel = fmt::format("int8pack_mv_{}", scalarToMetalTypeString(A));
++        } else {
++          kernel = fmt::format("large_m_int8pack_mm_{}", scalarToMetalTypeString(A));
++        }
++        id<MTLComputePipelineState> quantizedPSO = lib.getPipelineStateForFunc(kernel);
++        [computeEncoder setComputePipelineState:quantizedPSO];
++        mtl_setArgs(computeEncoder, A, B, scales, C, sizes);
++        if (M < 12) {
++          [computeEncoder setThreadgroupMemoryLength:32 atIndex:0];
++          [computeEncoder dispatchThreadgroups:MTLSizeMake((N + 7) / 8, M, 1)
++                         threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
++        } else {
++          [computeEncoder setThreadgroupMemoryLength:12288 atIndex:0];
++          [computeEncoder dispatchThreadgroups:MTLSizeMake((M + 31) / 32, (N + 63) / 64, 1)
++                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
++        }
+ #if _CAPTURE_KERNEL
+-      if (getMPSProfiler().isCapturing()) {
+-        getMPSProfiler().stopCapture(mpsStream);
+-      }
++        if (getMPSProfiler().isCapturing()) {
++          getMPSProfiler().stopCapture(mpsStream);
++        }
+ #endif
+-    }
+-  });
+-#else
+-  struct CachedGraph : public MPSCachedGraph {
+-    CachedGraph(MPSGraph* graph) : MPSCachedGraph(graph) {}
+-    MPSGraphTensor *ATensor = nil, *BTensor = nil, *scalesTensor = nil;
+-    MPSGraphTensor* outputTensor = nil;
+-  };
+-  @autoreleasepool {
+-    std::string key = __func__ + getTensorsStringKey({A, B, scales});
+-    auto cachedGraph = LookUpOrCreateCachedGraph<CachedGraph>(key, [&](auto mpsGraph, auto newCachedGraph) {
+-      newCachedGraph->ATensor = mpsGraphRankedPlaceHolder(mpsGraph, A);
+-      newCachedGraph->BTensor = mpsGraphRankedPlaceHolder(mpsGraph, B);
+-      newCachedGraph->scalesTensor = mpsGraphRankedPlaceHolder(mpsGraph, scales);
+-      auto castB = castMPSTensor(mpsGraph, newCachedGraph->BTensor, getMPSScalarType(A));
+-      auto transposedB = [mpsGraph transposeTensor:castB dimension:-1 withDimension:-2 name:nil];
+-      auto mmTensor = [mpsGraph matrixMultiplicationWithPrimaryTensor:newCachedGraph->ATensor
+-                                                      secondaryTensor:transposedB
+-                                                                 name:nil];
+-      newCachedGraph->outputTensor = [mpsGraph multiplicationWithPrimaryTensor:mmTensor
+-                                                               secondaryTensor:newCachedGraph->scalesTensor
+-                                                                          name:nil];
++      }
+     });
+-    auto APlaceholder = Placeholder(cachedGraph->ATensor, A);
+-    auto BPlaceholder = Placeholder(cachedGraph->BTensor, B);
+-    auto scalesPlaceholder = Placeholder(cachedGraph->scalesTensor, scales);
+-    auto outputPlaceholder = Placeholder(cachedGraph->outputTensor, C);
+-    runMPSGraph(getCurrentMPSStream(),
+-                cachedGraph->graph(),
+-                dictionaryFromPlaceholders(APlaceholder, BPlaceholder, scalesPlaceholder),
+-                outputPlaceholder);
++  } else {
++    struct CachedGraph : public MPSCachedGraph {
++      CachedGraph(MPSGraph* graph) : MPSCachedGraph(graph) {}
++      MPSGraphTensor *ATensor = nil, *BTensor = nil, *scalesTensor = nil;
++      MPSGraphTensor* outputTensor = nil;
++    };
++    @autoreleasepool {
++      std::string key = __func__ + getTensorsStringKey({A, B, scales});
++      auto cachedGraph = LookUpOrCreateCachedGraph<CachedGraph>(key, [&](auto mpsGraph, auto newCachedGraph) {
++        newCachedGraph->ATensor = mpsGraphRankedPlaceHolder(mpsGraph, A);
++        newCachedGraph->BTensor = mpsGraphRankedPlaceHolder(mpsGraph, B);
++        newCachedGraph->scalesTensor = mpsGraphRankedPlaceHolder(mpsGraph, scales);
++        auto castB = castMPSTensor(mpsGraph, newCachedGraph->BTensor, getMPSScalarType(A));
++        auto transposedB = [mpsGraph transposeTensor:castB dimension:-1 withDimension:-2 name:nil];
++        auto mmTensor = [mpsGraph matrixMultiplicationWithPrimaryTensor:newCachedGraph->ATensor
++                                                        secondaryTensor:transposedB
++                                                                   name:nil];
++        newCachedGraph->outputTensor = [mpsGraph multiplicationWithPrimaryTensor:mmTensor
++                                                                 secondaryTensor:newCachedGraph->scalesTensor
++                                                                            name:nil];
++      });
++      auto APlaceholder = Placeholder(cachedGraph->ATensor, A);
++      auto BPlaceholder = Placeholder(cachedGraph->BTensor, B);
++      auto scalesPlaceholder = Placeholder(cachedGraph->scalesTensor, scales);
++      auto outputPlaceholder = Placeholder(cachedGraph->outputTensor, C);
++      runMPSGraph(getCurrentMPSStream(),
++                  cachedGraph->graph(),
++                  dictionaryFromPlaceholders(APlaceholder, BPlaceholder, scalesPlaceholder),
++                  outputPlaceholder);
++    }
+   }
+-#endif
+ 
+   return C;
+ }

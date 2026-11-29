@@ -1,0 +1,32 @@
+diff --git a/aten/src/ATen/native/mps/operations/ReduceOps.mm b/aten/src/ATen/native/mps/operations/ReduceOps.mm
+index 708295c6..0e3e06d9 100644
+--- a/aten/src/ATen/native/mps/operations/ReduceOps.mm
++++ b/aten/src/ATen/native/mps/operations/ReduceOps.mm
+@@ -33,6 +33,7 @@
+ #include <ATen/ops/min_native.h>
+ #include <ATen/ops/nansum_native.h>
+ #include <ATen/ops/prod_native.h>
++#include <ATen/ops/prod.h>
+ #include <ATen/ops/std_mean_native.h>
+ #include <ATen/ops/std_native.h>
+ #include <ATen/ops/sum.h>
+@@ -1784,6 +1785,19 @@ Tensor trace_mps(const Tensor& self) {
+ 
+ TORCH_IMPL_FUNC(prod_out_mps)
+ (const Tensor& input_t, int64_t dim, bool keepdim, std::optional<ScalarType> dtype, const Tensor& output_t) {
++  // Discrete AMD GPUs: an int64 MPSGraph product over a non-innermost axis
++  // (reduce_multiple_passes_axes_mul) crashes the Metal compiler service and MPS aborts the
++  // process. Reducing over the innermost axis uses a kernel that compiles, so move the dim last.
++  const bool int64_reduction = dtype.has_value() ? *dtype == kLong : input_t.scalar_type() == kLong;
++  if (int64_reduction && input_t.dim() > 1) {
++    const int64_t wrapped_dim = maybe_wrap_dim(dim, input_t.dim());
++    static const bool is_apple7_plus = at::mps::is_apple_family_or_newer(at::mps::AppleGPUFamily::APPLE_7_PLUS);
++    if (wrapped_dim != input_t.dim() - 1 && !is_apple7_plus) {
++      auto result = at::prod(input_t.movedim(wrapped_dim, -1).contiguous(), -1, /*keepdim=*/false, dtype);
++      output_t.copy_(keepdim ? result.unsqueeze(wrapped_dim) : result);
++      return;
++    }
++  }
+   int64_t dims[1] = {dim};
+   reduction_out_mps(input_t, IntArrayRef(dims, 1), keepdim, dtype, output_t, MPSReductionType::PROD, "prod_out_mps");
+ }

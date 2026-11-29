@@ -1,0 +1,210 @@
+--- a/aten/src/ATen/native/mps/kernels/Copy.metal
++++ b/aten/src/ATen/native/mps/kernels/Copy.metal
+@@ -69,3 +69,74 @@
+ 
+ REGISTER_UNARY_OP(copy_conj_neg, float2, float2);
+ REGISTER_UNARY_OP(copy_conj_neg, half2, half2);
++
++// Tiled 32x32 transpose(+cast) for batched 2-D transposed views: src is
++// physically [B, N, M] contiguous (logical [B, M, N] with strides (M*N, 1, M))
++// and dst is physically [B, M, N] contiguous. Avoids uncoalesced strided reads
++// on discrete AMD GPUs (e.g. 4096x4096 fp16 w.t().contiguous(): ~25 ms via
++// strided copy_identity vs ~0.8 ms contiguous).
++template <typename Tin, typename Tout>
++kernel void transpose_copy(
++    const device Tin* src [[buffer(0)]],
++    device Tout* dst [[buffer(1)]],
++    constant uint4& sizes [[buffer(2)]], // (B, M, N, unused)
++    uint3 tgid [[threadgroup_position_in_grid]],
++    uint3 tid [[thread_position_in_threadgroup]]) {
++  if (tgid.z >= sizes.x) {
++    return;
++  }
++  const uint M = sizes.y;
++  const uint N = sizes.z;
++  const ulong batch_offset = ulong(tgid.z) * ulong(M) * ulong(N);
++  const uint tile_j = tgid.x * 32;
++  const uint tile_i = tgid.y * 32;
++
++  threadgroup Tin tile[32][33];
++
++  // Coalesced load from src[b, j, i] (i contiguous across tid.x).
++  const uint load_i = tile_i + tid.x;
++  if (load_i < M) {
++    for (uint dy = 0; dy < 32; dy += 8) {
++      const uint load_j = tile_j + tid.y + dy;
++      if (load_j < N) {
++        tile[tid.y + dy][tid.x] =
++            src[batch_offset + ulong(load_j) * ulong(M) + ulong(load_i)];
++      }
++    }
++  }
++
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++
++  // Coalesced store to dst[b, i, j] (j contiguous across tid.x).
++  const uint store_j = tile_j + tid.x;
++  if (store_j < N) {
++    for (uint dy = 0; dy < 32; dy += 8) {
++      const uint store_i = tile_i + tid.y + dy;
++      if (store_i < M) {
++        dst[batch_offset + ulong(store_i) * ulong(N) + ulong(store_j)] =
++            static_cast<Tout>(tile[tid.x][tid.y + dy]);
++      }
++    }
++  }
++}
++
++#define REGISTER_TRANSPOSE_COPY(IN_DTYPE, OUT_DTYPE)                 \
++  template [[host_name("transpose_copy_" #IN_DTYPE "_" #OUT_DTYPE)]] \
++  [[kernel]] void transpose_copy<IN_DTYPE, OUT_DTYPE>(               \
++      const device IN_DTYPE* src [[buffer(0)]],                      \
++      device OUT_DTYPE* dst [[buffer(1)]],                           \
++      constant uint4& sizes [[buffer(2)]],                           \
++      uint3 tgid [[threadgroup_position_in_grid]],                   \
++      uint3 tid [[thread_position_in_threadgroup]])
++
++// Same-dtype copies by element size (1/2/4/8 bytes, incl. complex64 as ulong).
++REGISTER_TRANSPOSE_COPY(uchar, uchar);
++REGISTER_TRANSPOSE_COPY(ushort, ushort);
++REGISTER_TRANSPOSE_COPY(uint, uint);
++REGISTER_TRANSPOSE_COPY(ulong, ulong);
++
++// Floating-point casts.
++REGISTER_TRANSPOSE_COPY(half, float);
++REGISTER_TRANSPOSE_COPY(float, half);
++REGISTER_TRANSPOSE_COPY(bfloat, float);
++REGISTER_TRANSPOSE_COPY(float, bfloat);
+--- a/aten/src/ATen/native/mps/operations/Copy.mm
++++ b/aten/src/ATen/native/mps/operations/Copy.mm
+@@ -12,6 +12,7 @@
+ #include <ATen/ops/view_as_real.h>
+ #include <ATen/ops/zeros_like.h>
+ #include <fmt/format.h>
++#include <array>
+ 
+ namespace at::native {
+ #ifndef PYTORCH_JIT_COMPILE_SHADERS
+@@ -21,12 +22,103 @@
+ #endif
+ 
+ namespace mps {
++
++// Tiled 32x32 transpose(+cast) fast path for large batched 2-D transposed views.
++// On discrete AMD GPUs, copy_identity_strided* reads across 8 KiB strides (e.g.
++// 4096x4096 fp16 w.t().contiguous(): ~25 ms vs ~0.8 ms contiguous); tiling in
++// threadgroup memory coalesces both reads and writes.
++static bool try_transpose_copy(const Tensor& dst, const Tensor& src) {
++  if (!dst.is_mps() || !src.is_mps() || dst.sizes() != src.sizes()) {
++    return false;
++  }
++  const auto ndim = src.dim();
++  if (ndim < 2) {
++    return false;
++  }
++  const int64_t M = src.size(ndim - 2);
++  const int64_t N = src.size(ndim - 1);
++  constexpr int64_t kMinNumel = 65536;
++  const int64_t numel = src.numel();
++  if (M <= 1 || N <= 1 || numel < kMinNumel) {
++    return false;
++  }
++  if (src.is_conj() || dst.is_conj() || src.is_neg() || dst.is_neg()) {
++    return false;
++  }
++  if (!dst.is_contiguous() || src.stride(ndim - 2) != 1 || src.stride(ndim - 1) != M ||
++      !src.transpose(-2, -1).is_contiguous()) {
++    return false;
++  }
++  if (dst.storage().is_alias_of(src.storage())) {
++    return false;
++  }
++
++  const int64_t B = numel / (M * N);
++  constexpr int64_t kMaxDim = 0x7fffffff;
++  if (B > kMaxDim || M > kMaxDim || N > kMaxDim) {
++    return false;
++  }
++
++  std::string kernel_name;
++  const auto src_st = src.scalar_type();
++  const auto dst_st = dst.scalar_type();
++  if (src_st == dst_st) {
++    switch (src.element_size()) {
++      case 1:
++        kernel_name = "transpose_copy_uchar_uchar";
++        break;
++      case 2:
++        kernel_name = "transpose_copy_ushort_ushort";
++        break;
++      case 4:
++        kernel_name = "transpose_copy_uint_uint";
++        break;
++      case 8:
++        kernel_name = "transpose_copy_ulong_ulong";
++        break;
++      default:
++        return false;
++    }
++  } else {
++    const bool supported_cast = (src_st == kHalf && dst_st == kFloat) || (src_st == kFloat && dst_st == kHalf) ||
++        (src_st == kBFloat16 && dst_st == kFloat) || (src_st == kFloat && dst_st == kBFloat16);
++    if (!supported_cast) {
++      return false;
++    }
++    kernel_name = fmt::format("transpose_copy_{}_{}", scalarToMetalTypeString(src_st), scalarToMetalTypeString(dst_st));
++  }
++
++  const std::array<uint32_t, 4> sizes = {
++      static_cast<uint32_t>(B), static_cast<uint32_t>(M), static_cast<uint32_t>(N), 0u};
++  const MTLSize grid_size = MTLSizeMake(
++      static_cast<NSUInteger>(((N + 31) / 32) * 32),
++      static_cast<NSUInteger>(((M + 31) / 32) * 8),
++      static_cast<NSUInteger>(B));
++  const MTLSize tg_size = MTLSizeMake(32, 8, 1);
++
++  MPSStream* stream = getCurrentMPSStream();
++  dispatch_sync_with_rethrow(stream->queue(), ^() {
++    @autoreleasepool {
++      id<MTLComputeCommandEncoder> enc = stream->commandEncoder();
++      auto pso = lib.getPipelineStateForFunc(kernel_name);
++      getMPSProfiler().beginProfileKernel(pso, kernel_name, {src, dst});
++      [enc setComputePipelineState:pso];
++      mtl_setArgs(enc, src, dst, sizes);
++      [enc dispatchThreads:grid_size threadsPerThreadgroup:tg_size];
++      getMPSProfiler().endProfileKernel(pso);
++    }
++  });
++  return true;
++}
+ 
+ // MPS->MPS dtype-and/or-conj/neg-bit copy via the unary-kernel cast path. One kernel per output dtype handles every
+ // input dtype the runtime switch covers; the (needs_conj, needs_neg) pair selects the functor. Conj+neg uses a fused
+ // copy_conj_neg functor for complex (the only case where it differs from neg); real types route through copy_neg.
+ // Strided iterators get the `_strided_castout_<in>` template; contiguous get `_dense_castout_*`.
+ static void copy_cast_kernel_mps(at::Tensor& dst, const at::Tensor& src) {
++  if (try_transpose_copy(dst, src)) {
++    return;
++  }
+   const bool needs_conj = src.is_conj() != dst.is_conj();
+   const bool needs_neg = src.is_neg() != dst.is_neg();
+ 
+@@ -258,10 +350,16 @@
+   // gather into dst. This reduces the overhead of doing an additional blit for most cases.
+   bool returnGatherOutput = dst_.is_contiguous();
+   Tensor src;
+-  auto sameMemFormat =
+-      src_.is_contiguous(dst_.suggest_memory_format()) && dst_.is_contiguous(dst_.suggest_memory_format());
+   const bool sameDataType =
+       src_.dtype() == dst_.dtype() && src_.is_conj() == dst_.is_conj() && src_.is_neg() == dst_.is_neg();
++  // Treat identical dense non-overlapping strides (e.g. w.t().to(float32), ~50 ms via gather+scatter
++  // double transpose on AMD) as sameMemFormat so copy takes a single flat blit or cast. Skip when
++  // !sameDataType && dst_byte_offset != 0 because that branch stages into a contiguous temp and blits.
++  const bool sameDenseStrides = src_.strides() == dst_.strides() && src_.is_non_overlapping_and_dense() &&
++      dst_.is_non_overlapping_and_dense() && (sameDataType || !dst_byte_offset);
++  auto sameMemFormat =
++      (src_.is_contiguous(dst_.suggest_memory_format()) && dst_.is_contiguous(dst_.suggest_memory_format())) ||
++      sameDenseStrides;
+ 
+   if ((!src_.is_contiguous(MemoryFormat::Contiguous) && !sameMemFormat) ||
+       // the copy_cast path requires storage_offset to be applied before casting

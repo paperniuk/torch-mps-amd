@@ -1,0 +1,51 @@
+diff --git a/aten/src/ATen/native/mps/operations/Convolution.mm b/aten/src/ATen/native/mps/operations/Convolution.mm
+index 255a9028..5c43a677 100644
+--- a/aten/src/ATen/native/mps/operations/Convolution.mm
++++ b/aten/src/ATen/native/mps/operations/Convolution.mm
+@@ -948,6 +948,7 @@ static Tensor _mps_convolution_impl(const Tensor& input_t,
+   }
+ 
+   convolution_shape_check(c, input, weight, output, padding, stride, dilation, groups);
++  std::optional<Tensor> output_scratch;
+ 
+   if (is3DConv) {
+     if (conv3d_is_pointwise(weight_t, stride, padding, groups)) {
+@@ -1054,7 +1055,14 @@ static Tensor _mps_convolution_impl(const Tensor& input_t,
+ 
+     const auto input_for_graph = materialize_for_conv(input_t, input_suggested_layout);
+     auto inputPlaceholder = make_conv_placeholder(cachedGraph->inputTensor_, input_for_graph, input_suggested_layout);
+-    auto outputPlaceholder = make_conv_placeholder(cachedGraph->outputTensor_, output_t, input_suggested_layout);
++    // On discrete AMD GPUs MPSGraph mis-writes strided (e.g. channels_last output for an NCHW
++    // graph) outputs; compute into a scratch tensor in the graph's layout and copy back.
++    if (!at::mps::is_apple_family_or_newer(at::mps::AppleGPUFamily::APPLE_7_PLUS) &&
++        !output_t.is_contiguous(input_suggested_layout)) {
++      output_scratch = at::empty_like(output_t, output_t.options().memory_format(input_suggested_layout));
++    }
++    auto outputPlaceholder = make_conv_placeholder(
++        cachedGraph->outputTensor_, output_scratch ? *output_scratch : output_t, input_suggested_layout);
+     // MPSGraph conv miscomputes for non-dense (offset/gapped) weight views; gather instead of using the strided API.
+     auto weightsPlaceholder =
+         Placeholder(cachedGraph->weightTensor_, weight_t, nil, true, MPSDataTypeInvalid, /*useMPSStridedAPI=*/false);
+@@ -1076,6 +1084,9 @@ static Tensor _mps_convolution_impl(const Tensor& input_t,
+ 
+     runMPSGraph(stream, cachedGraph->graph(), feeds, outputPlaceholder);
+   }
++  if (output_scratch) {
++    output_t.copy_(*output_scratch);
++  }
+ 
+   return output_t;
+ }
+@@ -1144,7 +1155,11 @@ static Tensor mps_convolution_backward_input(IntArrayRef input_size,
+   // Contig scratch when graph emits NCDHW but grad_input is CL3d -- covers
+   // the macOS-14 fallback and the 3D NCDHW fallback on macOS 15+.
+   std::optional<Tensor> grad_input_c;
+-  const bool needs_contig_scratch = is_channels_last && (is3DConv && !use_dhwio);
++  // Discrete AMD GPUs: MPSGraph mis-writes the strided channels_last grad_input of an NCHW graph.
++  const bool needs_contig_scratch = is_channels_last &&
++      ((is3DConv && !use_dhwio) ||
++       (!is3DConv && desc_layout == kContiguous &&
++        !at::mps::is_apple_family_or_newer(at::mps::AppleGPUFamily::APPLE_7_PLUS)));
+   if (needs_contig_scratch) {
+     grad_input_c = at::empty_like(grad_input_t, grad_input_t.options().memory_format(MemoryFormat::Contiguous));
+   }

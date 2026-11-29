@@ -1,0 +1,11 @@
+target-version = "py312"
+line-length = 120
+
+[lint]
+# CI gate: real bugs only (syntax errors, undefined names, unused imports/variables, redefinitions).
+select = ["E9", "F63", "F7", "F82", "F401", "F811", "F841"]
+
+[lint.per-file-ignores]
+# Benchmarks close over tensors in lambdas and `del` them afterwards to free VRAM; ruff reports
+# those closure references as undefined (F821) although they run before the `del`.
+"scripts/test_amd_*.py" = ["F821"]
