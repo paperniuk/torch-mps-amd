@@ -1,4 +1,42 @@
 {
-  "torch": [],
-  "torchvision": []
+  "torch": [
+    {
+      "filename": "torch-2.13.0-cp312-cp312-macosx_14_0_x86_64.whl",
+      "sha256": "3a3eae25c33d274a164b3744023ea41d1079cf27ae62cbeb855f78e7a7cf9d7e",
+      "tag": "v2.13.0-r1",
+      "url": "https://github.com/paperniuk/torch-mps-amd/releases/download/v2.13.0-r1/torch-2.13.0-cp312-cp312-macosx_14_0_x86_64.whl"
+    },
+    {
+      "filename": "torch-2.14.1-cp312-cp312-macosx_14_0_x86_64.whl",
+      "sha256": "3a9a71cb29c0eee4d791c3035d5d1403458916175fb69cdd2ca4f4b136f97070",
+      "tag": "v2.14.1-r1",
+      "url": "https://github.com/paperniuk/torch-mps-amd/releases/download/v2.14.1-r1/torch-2.14.1-cp312-cp312-macosx_14_0_x86_64.whl"
+    },
+    {
+      "filename": "torch-2.15.0-cp312-cp312-macosx_15_0_x86_64.whl",
+      "sha256": "89d5f17825883fd70f229330c1cb7a9bd1d15f9b6294c95a3efc70a50105853f",
+      "tag": "v2.15.0-r1",
+      "url": "https://github.com/paperniuk/torch-mps-amd/releases/download/v2.15.0-r1/torch-2.15.0-cp312-cp312-macosx_15_0_x86_64.whl"
+    }
+  ],
+  "torchvision": [
+    {
+      "filename": "torchvision-0.27.1-cp312-cp312-macosx_14_0_x86_64.whl",
+      "sha256": "0bf81dc8fa5120a9bd55216f133633ba5e1b8d17296782fef9a9bf4dc9aab7f5",
+      "tag": "v2.13.0-r1",
+      "url": "https://github.com/paperniuk/torch-mps-amd/releases/download/v2.13.0-r1/torchvision-0.27.1-cp312-cp312-macosx_14_0_x86_64.whl"
+    },
+    {
+      "filename": "torchvision-0.28.0-cp312-cp312-macosx_14_0_x86_64.whl",
+      "sha256": "e649bdaabd9409fec00258db5095341b1640e6589d3159c1911d6c0cf81969c7",
+      "tag": "v2.14.1-r1",
+      "url": "https://github.com/paperniuk/torch-mps-amd/releases/download/v2.14.1-r1/torchvision-0.28.0-cp312-cp312-macosx_14_0_x86_64.whl"
+    },
+    {
+      "filename": "torchvision-0.29.2-py3-none-macosx_14_0_x86_64.whl",
+      "sha256": "7bda182720f73c455c3adcd7285148cb9ccb2ce7f45cdfd779d714d1f32a0285",
+      "tag": "v2.15.0-r1",
+      "url": "https://github.com/paperniuk/torch-mps-amd/releases/download/v2.15.0-r1/torchvision-0.29.2-py3-none-macosx_14_0_x86_64.whl"
+    }
+  ]
 }

@@ -18,25 +18,23 @@ These wheels are drop-in replacements for the `torch` / `torchvision` packages, 
 
 ## Quick Install
 
-> **No wheels are published yet.** The first release will cover **PyTorch 2.13.0, 2.14.1 and 2.15.0**, each with
-> the full patch series. Until then, build from source (see below).
-
-Once a release is published, install from the wheel index:
+Wheels for **PyTorch 2.13.0, 2.14.1 and 2.15.0** are published as [GitHub Releases](https://github.com/paperniuk/torch-mps-amd/releases)
+and served from a PEP 503 index. Pin torch and the matching TorchVision together (see the table below):
 
 ```bash
-uv pip install torch torchvision \
+uv pip install torch==2.15.0 torchvision==0.29.2 \
   --extra-index-url https://paperniuk.github.io/torch-mps-amd/whl/
 ```
 
-*(Works identically with `pip install ... --extra-index-url ...`.)*
+*(Works identically with `pip install ... --extra-index-url ...`. On macOS 14 use `torch==2.14.1 torchvision==0.28.0`.)*
 
 ### Patch series status (`Python 3.12 · macOS x86_64`)
 
 | PyTorch | TorchVision | Min macOS | Patches | Status |
 | :--- | :--- | :--- | :--- | :--- |
-| `2.13.0` | `0.27.1` | **macOS 14.0+** | [13 patches](patches/pytorch/v2.13.0/) | Release candidate: built and tested on Radeon Pro 5300M |
-| `2.14.1` | `0.28.0` | **macOS 14.0+** | [13 patches](patches/pytorch/v2.14.1/) | Release candidate: built and tested on Radeon Pro 5300M |
-| `2.15.0` | `0.29.2` | **macOS 15.0+** | [13 patches](patches/pytorch/v2.15.0/) | Release candidate: built and tested on Radeon Pro 5300M |
+| `2.13.0` | `0.27.1` | **macOS 14.0+** | [13 patches](patches/pytorch/v2.13.0/) | Released ([`v2.13.0-r1`](https://github.com/paperniuk/torch-mps-amd/releases/tag/v2.13.0-r1)), tested on Radeon Pro 5300M |
+| `2.14.1` | `0.28.0` | **macOS 14.0+** | [13 patches](patches/pytorch/v2.14.1/) | Released ([`v2.14.1-r1`](https://github.com/paperniuk/torch-mps-amd/releases/tag/v2.14.1-r1)), tested on Radeon Pro 5300M |
+| `2.15.0` | `0.29.2` | **macOS 15.0+** | [13 patches](patches/pytorch/v2.15.0/) | Released ([`v2.15.0-r1`](https://github.com/paperniuk/torch-mps-amd/releases/tag/v2.15.0-r1)), tested on Radeon Pro 5300M |
 | `2.12.1` | `0.26.0` | **macOS 14.0+** | [6 patches](patches/pytorch/v2.12.1/) | Deferred |
 
 Verify GPU acceleration:
