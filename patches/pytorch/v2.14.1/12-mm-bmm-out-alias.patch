@@ -1,0 +1,30 @@
+diff --git a/aten/src/ATen/native/mps/operations/LinearAlgebra.mm b/aten/src/ATen/native/mps/operations/LinearAlgebra.mm
+--- a/aten/src/ATen/native/mps/operations/LinearAlgebra.mm
++++ b/aten/src/ATen/native/mps/operations/LinearAlgebra.mm
+@@ -1148,6 +1148,13 @@
+     return output.zero_();
+   }
+ 
++  // The MPSGraph/MPSNDArray matmul writes the output while still reading the inputs, so
++  // mm(a, b, out=a) (or out=b) silently returns garbage for larger sizes. Compute out of place.
++  if (output.is_alias_of(self) || output.is_alias_of(other)) {
++    output.copy_(at::mm(self, other));
++    return output;
++  }
++
+   if (amd_half_gemm_via_fp32(self, other)) {
+     amd_half_mm_via_fp32(self, other, Tensor(), 1, 1, output);
+     return output;
+@@ -1611,6 +1618,12 @@
+     return result;
+   }
+ 
++  // Same as mm: bmm(a, b, out=a) / out=b must not read inputs the kernel is overwriting.
++  if (result.is_alias_of(batch1) || result.is_alias_of(batch2)) {
++    result.copy_(at::bmm(batch1, batch2));
++    return result;
++  }
++
+   if (c10::isIntegralType(batch1.scalar_type(), true)) {
+     return do_metal_bmm(batch1, batch2, result);
+   }

@@ -1,13 +1,14 @@
-# passed=8334 failed=68 skipped=1466 (2.13.0 + patches 01-12; r2 without 09-12: failed=73; r1: failed=156, 9 crashes)
-TestAutocastMPS::test_matmul_autocast	mismatch
+# torch-mps-amd v2.13.0 + patches 11-14 (candidate p14) on Radeon Pro 5300M (macOS 26), upstream test_mps.py @ v2.13.0, 2026-11-29
+# passed=8337 failed=65 skipped=1466 (previous baseline: passed=8334 failed=68 skipped=1466)
+# kind 'flaky' = order-dependent or intermittent, reproduces without patches 09-14
 TestConsistencyMPS::test_grid_sampler_3d_half_precision_mps_bfloat16	mismatch
 TestConsistencyMPS::test_grid_sampler_3d_half_precision_mps_float16	mismatch
 TestConsistencyMPS::test_grid_sampler_3d_nan_mps	mismatch
 TestConsistencyMPS::test_output_grad_match_bmm_mps_float16	mismatch
+TestConsistencyMPS::test_output_grad_match_combinations_mps_float16	flaky
 TestConsistencyMPS::test_output_grad_match_grid_sampler_3d_mps_float32	mismatch
 TestConsistencyMPS::test_output_grad_match_masked_log_softmax_mps_float16	mismatch
 TestConsistencyMPS::test_output_grad_match_masked_log_softmax_mps_float32	mismatch
-TestConsistencyMPS::test_output_grad_match_mm_mps_float16	mismatch
 TestConsistencyMPS::test_output_grad_match_native_layer_norm_mps_float32	mismatch
 TestConsistencyMPS::test_output_grad_match_nn_functional_bilinear_mps_float16	mismatch
 TestConsistencyMPS::test_output_grad_match_nn_functional_grid_sample_mps_float32	mismatch
@@ -25,7 +26,6 @@ TestConsistencyMPS::test_output_match_div_floor_rounding_mps_int8	mismatch
 TestConsistencyMPS::test_output_match_fft_hfft2_mps_complex64	mismatch
 TestConsistencyMPS::test_output_match_fft_hfft_mps_complex64	mismatch
 TestConsistencyMPS::test_output_match_floor_divide_mps_int8	mismatch
-TestConsistencyMPS::test_output_match_index_reduce_prod_mps_bfloat16	flaky
 TestConsistencyMPS::test_output_match_masked_log_softmax_mps_bfloat16	mismatch
 TestConsistencyMPS::test_output_match_masked_log_softmax_mps_float16	mismatch
 TestConsistencyMPS::test_output_match_masked_log_softmax_mps_float32	mismatch
@@ -67,3 +67,4 @@ TestSDPA::test_prefill_attention_fully_masked_rows_float32_head_dim_128_variant_
 TestSDPA::test_prefill_attention_fully_masked_rows_float32_head_dim_64_variant_causal_with_inf	error
 TestSDPA::test_prefill_attention_layouts_float16_head_dim_128_layout_sliced_head_is_causal_False	mismatch
 TestSDPA::test_prefill_attention_layouts_float16_head_dim_128_layout_sliced_head_is_causal_True	mismatch
+TestSDPA::test_sdpa_fp32_no_memory_leak	flaky

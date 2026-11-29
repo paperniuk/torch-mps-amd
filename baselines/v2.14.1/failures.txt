@@ -1,15 +1,14 @@
-# torch-mps-amd v2.14.1-r2 wheel (patches 01-03,05-08) on Radeon Pro 5300M (macOS 26), upstream test_mps.py @ v2.14.1, 2026-11-28
-# passed=8909 failed=80 skipped=1400 (r1: passed=8744 failed=245, 8 crashes)
-TestAutocastMPS::test_matmul_autocast	mismatch
+# torch-mps-amd v2.14.1 + patches 11-14 (candidate p14) on Radeon Pro 5300M (macOS 26), upstream test_mps.py @ v2.14.1, 2026-11-29
+# passed=8914 failed=75 skipped=1400 (previous baseline: passed=8909 failed=80 skipped=1400)
+# kind 'flaky' = order-dependent or intermittent, reproduces without patches 09-14
 TestConsistencyMPS::test_grid_sampler_3d_half_precision_mps_bfloat16	mismatch
 TestConsistencyMPS::test_grid_sampler_3d_half_precision_mps_float16	mismatch
 TestConsistencyMPS::test_grid_sampler_3d_nan_mps	mismatch
 TestConsistencyMPS::test_output_grad_match_bmm_mps_float16	mismatch
-TestConsistencyMPS::test_output_grad_match_cdist_mps_float16	mismatch
+TestConsistencyMPS::test_output_grad_match_combinations_mps_float16	flaky
 TestConsistencyMPS::test_output_grad_match_grid_sampler_3d_mps_float32	mismatch
 TestConsistencyMPS::test_output_grad_match_masked_log_softmax_mps_float16	mismatch
 TestConsistencyMPS::test_output_grad_match_masked_log_softmax_mps_float32	mismatch
-TestConsistencyMPS::test_output_grad_match_mm_mps_float16	mismatch
 TestConsistencyMPS::test_output_grad_match_native_layer_norm_mps_float32	mismatch
 TestConsistencyMPS::test_output_grad_match_nn_functional_bilinear_mps_float16	mismatch
 TestConsistencyMPS::test_output_grad_match_nn_functional_conv_transpose3d_mps_float32	error
@@ -22,11 +21,8 @@ TestConsistencyMPS::test_output_grad_match_polygamma_polygamma_n_3_mps_float32	m
 TestConsistencyMPS::test_output_grad_match_polygamma_polygamma_n_4_mps_float32	mismatch
 TestConsistencyMPS::test_output_grad_match_special_hermite_polynomial_he_mps_float32	mismatch
 TestConsistencyMPS::test_output_grad_match_special_polygamma_special_polygamma_n_0_mps_float32	mismatch
-TestConsistencyMPS::test_output_match___rmatmul___mps_bfloat16	mismatch
 TestConsistencyMPS::test_output_match___rmod___mps_int8	mismatch
 TestConsistencyMPS::test_output_match_bmm_mps_float32	mismatch
-TestConsistencyMPS::test_output_match_cdist_mps_bfloat16	mismatch
-TestConsistencyMPS::test_output_match_cdist_mps_float16	mismatch
 TestConsistencyMPS::test_output_match_div_floor_rounding_mps_int8	mismatch
 TestConsistencyMPS::test_output_match_fft_hfft2_mps_complex64	mismatch
 TestConsistencyMPS::test_output_match_fft_hfft_mps_complex64	mismatch
@@ -35,7 +31,6 @@ TestConsistencyMPS::test_output_match_index_reduce_prod_mps_bfloat16	mismatch
 TestConsistencyMPS::test_output_match_masked_log_softmax_mps_bfloat16	mismatch
 TestConsistencyMPS::test_output_match_masked_log_softmax_mps_float16	mismatch
 TestConsistencyMPS::test_output_match_masked_log_softmax_mps_float32	mismatch
-TestConsistencyMPS::test_output_match_matmul_mps_bfloat16	mismatch
 TestConsistencyMPS::test_output_match_matrix_exp_mps_float32	mismatch
 TestConsistencyMPS::test_output_match_nn_functional_bilinear_mps_float16	mismatch
 TestConsistencyMPS::test_output_match_nn_functional_conv_transpose1d_mps_complex64	mismatch
@@ -80,3 +75,4 @@ TestSDPA::test_prefill_attention_scale_float16_head_dim_128_1p0	mismatch
 TestSDPA::test_prefill_attention_scale_float16_head_dim_128_3p7	mismatch
 TestSDPA::test_prefill_attention_scale_float16_head_dim_80_1p0	mismatch
 TestSDPA::test_prefill_attention_scale_float16_head_dim_80_3p7	mismatch
+TestSDPA::test_sdpa_fp32_no_memory_leak	flaky

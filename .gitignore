@@ -21,3 +21,6 @@ test-results/
 
 # Pre-patch tree snapshots used to generate patches
 kernels/amd_gemm/pre*/
+kernels/amd_gemm/port-*/pre*/
+kernels/amd_gemm/port-*/agy.log
+kernels/amd_gemm/port-*/*.diff

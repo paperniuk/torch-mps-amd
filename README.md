@@ -18,8 +18,8 @@ These wheels are drop-in replacements for the `torch` / `torchvision` packages, 
 
 ## Quick Install
 
-> **No wheels are published yet.** The first release will be **PyTorch 2.13.0** with the full patch series;
-> 2.14.1 and 2.15.0 follow once the newer patches are ported and tested. Until then, build from source (see below).
+> **No wheels are published yet.** The first release will cover **PyTorch 2.13.0, 2.14.1 and 2.15.0**, each with
+> the full patch series. Until then, build from source (see below).
 
 Once a release is published, install from the wheel index:
 
@@ -35,8 +35,8 @@ uv pip install torch torchvision \
 | PyTorch | TorchVision | Min macOS | Patches | Status |
 | :--- | :--- | :--- | :--- | :--- |
 | `2.13.0` | `0.27.1` | **macOS 14.0+** | [13 patches](patches/pytorch/v2.13.0/) | Release candidate: built and tested on Radeon Pro 5300M |
-| `2.14.1` | `0.28.0` | **macOS 14.0+** | [9 patches](patches/pytorch/v2.14.1/) | Porting `11`–`14` |
-| `2.15.0` | `0.29.2` | **macOS 15.0+** | [9 patches](patches/pytorch/v2.15.0/) | Porting `11`–`14` |
+| `2.14.1` | `0.28.0` | **macOS 14.0+** | [13 patches](patches/pytorch/v2.14.1/) | Release candidate: built and tested on Radeon Pro 5300M |
+| `2.15.0` | `0.29.2` | **macOS 15.0+** | [13 patches](patches/pytorch/v2.15.0/) | Release candidate: built and tested on Radeon Pro 5300M |
 | `2.12.1` | `0.26.0` | **macOS 14.0+** | [6 patches](patches/pytorch/v2.12.1/) | Deferred |
 
 Verify GPU acceleration:
@@ -130,7 +130,7 @@ Recommended for inference and image generation (e.g. ComfyUI with `--force-fp16`
 
 ## Patch Series (`patches/pytorch/v2.15.0/`)
 
-All changes relative to upstream PyTorch `v2.15.0` are split into three focused patches:
+All changes relative to upstream PyTorch `v2.15.0` start with three platform patches:
 
 1. **`01-mps-discrete-device-and-allocator.patch`**
    - Enables Metal 3 (`MTLGPUFamilyMetal3`) devices alongside `Apple7+`, selects discrete GPU with largest VRAM (plus `PYTORCH_MPS_DEVICE_NAME` / `PYTORCH_MPS_DEVICE_INDEX`).
@@ -148,8 +148,9 @@ All changes relative to upstream PyTorch `v2.15.0` are split into three focused 
      - `ScaledMM.mm` (`_scaled_mm` -> `at::mm` + scale/bias)
      - `GroupedMM.mm` (`_grouped_mm` -> per-group `at::mm`)
 
-The **2.13** series (`patches/pytorch/v2.13.0/`) additionally carries AMD-specific fixes that are being ported forward:
-`05` branch-free bitonic sort compare, `06` strided-output Metal matmul path, `07` strided-output conv scratch, `08` int64 `prod` on the innermost axis, `09` fp16/bf16 GEMM via fp32, `10` `linear` backward with 1-D weight, `11` tiled transpose copy (`.t().contiguous()` 7–60× faster), `12` `mm`/`bmm` with `out=` aliasing an input, `13` custom fp16/bf16 GEMM/GEMV kernels, `14` opt-in fp16 accumulation fast mode.
+On top of those, every supported version carries the AMD-specific fixes:
+`04` non-negative bind offset in `flip` (2.15.0 only), `05` branch-free bitonic sort compare, `06` strided-output Metal matmul path, `07` strided-output conv scratch, `08` int64 `prod` on the innermost axis (2.13.0 / 2.14.1 only), `09` fp16/bf16 GEMM via fp32, `10` `linear` backward with 1-D weight, `11` tiled transpose copy (`.t().contiguous()` 7–60× faster), `12` `mm`/`bmm` with `out=` aliasing an input, `13` custom fp16/bf16 GEMM/GEMV kernels, `14` opt-in fp16 accumulation fast mode.
+Patches `11`–`14` behave identically on 2.13.0, 2.14.1 and 2.15.0 (bit-identical default-mode output; only upstream API drift was adapted).
 
 ---
 
