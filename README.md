@@ -78,6 +78,20 @@ RDNA 1 and RDNA 2 match Apple Silicon's 32-lane simdgroup width (`threadExecutio
 
 ---
 
+## Using with ComfyUI and Unsloth Studio
+
+Tested on a Radeon Pro 5300M (4 GB) with `torch==2.15.0` + `torchvision==0.29.2` from this index.
+
+**ComfyUI.** Stock ComfyUI treats every MPS device as unified memory, so on a 4 GB Radeon it plans with system RAM. Branch [`paperniuk/ComfyUI@amd-mps-discrete-pr`](https://github.com/paperniuk/ComfyUI/tree/amd-mps-discrete-pr) adds discrete-MPS handling: real VRAM, LOW_VRAM state, fp16, capped attention/VAE tiles, and `--fast fp16_accumulation` mapped to patch 14.
+
+| SD1.5 inpaint 512², 20 steps | Time | Peak memory |
+| --- | ---: | ---: |
+| upstream ComfyUI | 158 s | treated as 12.9 GB shared |
+| discrete-MPS branch | 41 s | 2.5 GB VRAM |
+| + `--fast fp16_accumulation` | 38 s | 2.5 GB VRAM |
+
+**Unsloth Studio (diffusion).** Branch [`paperniuk/unsloth@amd-mps-discrete-studio`](https://github.com/paperniuk/unsloth/tree/amd-mps-discrete-studio) runs Z-Image-Turbo, FLUX.3 Klein and Qwen-Image GGUF in 4 GB. Dense text encoders use native torch BF16 on these wheels, large Q8_0 projections go through torch GEMM, and fused Metal kernels are kept only where they still win (Q2_K–Q5_K, INT4). Set `UNSLOTH_MPS_FP16_ACCUMULATION=1` for about 17% faster Qwen-Image denoising.
+
 ## Environment Variables & Multi-GPU Support
 
 On Mac Pro (2019), Duo MPX cards, or MacBook Pro + eGPU setups, `torch-mps-amd` automatically picks the eligible Metal 3 discrete GPU with the largest VRAM (and prefers external eGPUs on ties). You can override selection explicitly:
